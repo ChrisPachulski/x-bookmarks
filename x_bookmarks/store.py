@@ -24,6 +24,7 @@ from .records import (
     is_agent_notice,
     is_bare_link,
     link_identity,
+    mis_decoded_count,
     thread_order,
 )
 
@@ -159,7 +160,7 @@ def merge_record(existing: BookmarkRecord, incoming: BookmarkRecord) -> Bookmark
         # truncate the only durable copy.
         reresolved = link.get("status") == "verified" and link.get("text")
         if prior and (not reresolved
-                      or len(link["text"]) < len(prior["text"])):
+                      or keeps_stored_text(prior["text"], link["text"])):
             links.append(prior)
         elif not link.get("text") and text_by_key.get(link_identity(link)):
             links.append({**link, "text": text_by_key[link_identity(link)]})
@@ -184,6 +185,24 @@ def merge_record(existing: BookmarkRecord, incoming: BookmarkRecord) -> Bookmark
     # record ends up marked finished while holding links that were never
     # attempted -- which then makes the resolve stage skip it forever.
     return derive_status(merged)  # type: ignore[return-value]
+
+
+# A page decoded with the right charset is about 1% shorter than its mojibake;
+# a re-fetch shorter than this share of the stored copy has lost content.
+REDECODED_MIN_SHARE = 0.9
+
+
+def keeps_stored_text(stored: str, incoming: str) -> bool:
+    """True when a verified re-resolution must not replace the stored text."""
+    # Shorter means lost content, except the same page re-decoded: fewer marks,
+    # nearly the same length. More marks never win, so an import cannot undo a repair.
+    stored_marks = mis_decoded_count(stored)
+    incoming_marks = mis_decoded_count(incoming)
+    if incoming_marks > stored_marks:
+        return True
+    if incoming_marks < stored_marks and len(incoming) >= REDECODED_MIN_SHARE * len(stored):
+        return False
+    return len(incoming) < len(stored)
 
 
 def merge_media(

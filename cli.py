@@ -65,7 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="reset X-post links holding only a URL (quoted Articles from "
              "earlier builds), then re-resolve them through the API; also "
              "relabel stored pages that are only a notice to AI agents and "
-             "derive every record's status again (both without network)")
+             "derive every record's status again (both without network); "
+             "re-fetch pages stored with the wrong charset")
 
     run_parser = subparsers.add_parser("run", help="fetch then resolve")
     run_parser.add_argument("--max-pages", type=int, default=None)
@@ -299,6 +300,20 @@ def command_resolve(root: Path, resolve_all: bool, limit: int | None) -> int:
     return 0
 
 
+def command_redecode(root: Path) -> int:
+    """Re-fetch stored pages decoded with the wrong charset. Returns records repaired."""
+    repaired = 0
+    for record in list(store.iter_records(root)):
+        try:
+            fixed, replaced = resolve.redecode_record(record)
+            if replaced:
+                store.write_json_atomic(store.record_path(root, fixed["id"]), fixed)
+                repaired += 1
+        except Exception as exc:
+            print(f"FAILED to re-decode {record.get('id')}: {exc}", file=sys.stderr)
+    return repaired
+
+
 def command_threads(root: Path, ids: list[str], limit: int) -> int:
     """Walk same-author threads for bookmarks already in the store.
 
@@ -395,6 +410,9 @@ def dispatch(args: argparse.Namespace) -> int:
             rederived = store.rederive_statuses(root)
             print(f"{rederived} records changed status on re-derivation "
                   "(thumbnail-only video, incomplete thread)")
+            redecoded = command_redecode(root)
+            print(f"re-decoded {redecoded} records whose stored pages were "
+                  "read with the wrong charset")
         return command_resolve(root, args.all, args.limit)
 
     if args.command == "run":

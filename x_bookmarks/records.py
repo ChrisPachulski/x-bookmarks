@@ -8,7 +8,7 @@ every stored file can be read without its siblings.
 
 import logging
 import re
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +36,9 @@ class LinkRecord(TypedDict):
     reason: str        # why, when status is not "verified"
     title: str
     text: str          # resolved article body or video transcript
+    # A page first stored with the wrong charset, kept after the re-fetch
+    # that replaced it.
+    mis_decoded_text: NotRequired[str]
 
 
 class AuthorRecord(TypedDict):
@@ -206,6 +209,22 @@ def is_agent_notice(text: str) -> bool:
     """
     text = text or ""
     return len(text) <= AGENT_NOTICE_MAX_CHARS and bool(_AGENT_NOTICE.match(text))
+
+
+# UTF-8 read as Latin-1: a lead byte (C2, C3, E2) shows up as a visible
+# letter followed by a continuation byte. The extractor strips the C1 control
+# characters (80-9F), so "We\u2019ll" can arrive as "We\u00e2ll" with nothing
+# between -- the last alternative catches that, at the cost of matching real
+# words such as "ch\u00e2teau". Callers compare counts, never trust one alone.
+_MIS_DECODED = re.compile(
+    "\u00c2[\u0080-\u00bf\\s]|\u00c3[\u0080-\u00bf]|\u00e2[\u0080-\u00bf]"
+    "|(?<=[A-Za-z])\u00e2(?=[a-z])"
+)
+
+
+def mis_decoded_count(text: str) -> int:
+    """How many marks of UTF-8 decoded as Latin-1 the text carries."""
+    return len(_MIS_DECODED.findall(text or ""))
 
 
 def playable_url(item: dict[str, Any]) -> str:

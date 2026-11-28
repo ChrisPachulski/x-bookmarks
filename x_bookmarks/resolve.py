@@ -23,6 +23,7 @@ from .records import (
     is_agent_notice,
     is_bare_link,
     is_x_article,
+    mis_decoded_count,
     record_status,
     status_id_from_x_url,
     url_host,
@@ -99,6 +100,49 @@ def read_capped(response: Any) -> tuple[bytes, bool]:
 
 
 ###############################################################################
+# Decoding
+###############################################################################
+
+
+_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([^\s;\"']+)", re.I)
+_META_CHARSET = re.compile(
+    rb"<meta[^>]{0,200}?charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]+)", re.I)
+# A page declares its charset in the head; a match deeper in is page content.
+META_SNIFF_BYTES = 4096
+
+
+def known_codec(name: str) -> str:
+    """Python's canonical name for a codec, or "" when there is none."""
+    import codecs
+
+    if not name:
+        return ""
+    try:
+        return codecs.lookup(name).name
+    except LookupError:
+        return ""
+
+
+def body_encoding(payload: bytes, content_type: str) -> str:
+    """Header charset, else meta charset, else UTF-8 when valid, else cp1252."""
+    # requests reports ISO-8859-1 for any text/* response without a charset,
+    # which stored UTF-8 pages as mojibake marked verified.
+    header = _HEADER_CHARSET.search(content_type or "")
+    declared = known_codec(header.group(1) if header else "")
+    if not declared:
+        meta = _META_CHARSET.search(payload[:META_SNIFF_BYTES])
+        declared = known_codec(meta.group(1).decode("ascii", "ignore") if meta else "")
+    if declared:
+        return declared
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        # A body cut at the byte cap can end partway through a character.
+        return "utf-8" if error.start >= len(payload) - 3 else "cp1252"
+    return "utf-8"
+
+
+###############################################################################
 # Link expansion
 ###############################################################################
 
@@ -157,7 +201,6 @@ def extract_article(url: str) -> tuple[str, str, str]:
                 return "", "", f"not a text document ({content_type or 'unknown type'})"
 
             payload, truncated = read_capped(response)
-            encoding = response.encoding or "utf-8"
     except Exception as exc:
         return "", "", f"fetch failed: {type(exc).__name__}: {exc}"
 
@@ -172,7 +215,7 @@ def extract_article(url: str) -> tuple[str, str, str]:
 
     if truncated:
         log.warning("body of %s truncated at %d bytes", url, MAX_FETCH_BYTES)
-    html = payload.decode(encoding, errors="replace")
+    html = payload.decode(body_encoding(payload, content_type), errors="replace")
     title, text = extract_from_html(html, url)
     return title, text[:MAX_TEXT_CHARS], ""
 
@@ -489,6 +532,39 @@ def resolve_record(
         out.append(resolve_link(link, post_lookup=post_lookup))
 
     return derive_status({**record, "links": out})  # type: ignore[return-value]
+
+
+def is_pdf_url(url: str) -> bool:
+    """True when the URL path names a PDF (arxiv.org/pdf/... included)."""
+    path = url.lower().split("?", 1)[0]
+    return path.endswith(".pdf") or "/pdf/" in path
+
+
+def redecode_record(
+    record: BookmarkRecord,
+    post_lookup: dict[str, dict[str, str]] | None = None,
+) -> tuple[BookmarkRecord, int]:
+    """Re-fetch page links stored with the wrong charset. Returns (record, links replaced)."""
+    # A re-fetch wins only when non-empty with fewer marks; the stored copy is
+    # kept as mis_decoded_text (append-only). PDF text comes from pypdf, not a charset.
+    links: list[LinkRecord] = []
+    replaced = 0
+    for link in (record.get("links") or []):
+        stored = link.get("text") or ""
+        marks = mis_decoded_count(stored)
+        if (link.get("kind") != "article" or not marks
+                or is_pdf_url(link.get("expanded_url") or "")
+                or link.get("mis_decoded_text")):
+            links.append(link)
+            continue
+        fresh = resolve_link(link, post_lookup=post_lookup)
+        text = fresh.get("text") or ""
+        if text and mis_decoded_count(text) < marks:
+            links.append({**fresh, "mis_decoded_text": stored})
+            replaced += 1
+        else:
+            links.append(link)
+    return derive_status({**record, "links": links}), replaced  # type: ignore[return-value]
 
 
 def resolve_records(

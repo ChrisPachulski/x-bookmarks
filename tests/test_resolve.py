@@ -539,3 +539,112 @@ def test_resolve_all_does_not_refetch_a_page_snapshot(monkeypatch) -> None:
               "links": [make_link(status="verified", text="the page that day")]}
     resolved = resolve.resolve_record(record, skip_resolved=False)
     assert resolved["links"][0]["text"] == "the page that day"
+
+
+###############################################################################
+# Charset
+###############################################################################
+
+
+def test_undeclared_charset_reads_utf8_bytes_as_utf8() -> None:
+    payload = "<p>We\u2019ll ship \u00e9t\u00e9</p>".encode("utf-8")
+    assert resolve.body_encoding(payload, "text/html") == "utf-8"
+
+
+def test_header_charset_wins_over_the_bytes() -> None:
+    payload = "<p>caf\u00e9</p>".encode("utf-8")
+    assert resolve.body_encoding(payload, "text/html; charset=windows-1252") == "cp1252"
+
+
+def test_meta_charset_is_used_when_the_header_declares_none() -> None:
+    payload = b'<html><head><meta charset="shift_jis"></head>' + "\u65e5\u672c".encode("shift_jis")
+    assert resolve.body_encoding(payload, "text/html") == "shift_jis"
+
+
+def test_undeclared_non_utf8_body_falls_back_to_cp1252() -> None:
+    payload = "<p>caf\u00e9 \u2019</p>".encode("cp1252")
+    assert resolve.body_encoding(payload, "text/html") == "cp1252"
+
+
+def test_body_cut_partway_through_a_character_still_reads_as_utf8() -> None:
+    payload = "<p>We\u2019ll</p>".encode("utf-8") + "\u2019".encode("utf-8")[:2]
+    assert resolve.body_encoding(payload, "text/html") == "utf-8"
+
+
+def test_article_without_a_declared_charset_is_stored_without_mojibake(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    import types
+
+    import requests
+
+    body = "<html><body><p>We\u2019ll ship it.</p></body></html>".encode("utf-8")
+    response = types.SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "text/html"},
+        encoding="ISO-8859-1",  # what requests reports for this header
+        url="https://example.com/a",
+        iter_content=lambda chunk_size: iter([body]),
+    )
+    monkeypatch.setattr(requests, "get",
+                        lambda *a, **k: contextlib.nullcontext(response))
+    monkeypatch.setattr(resolve, "extract_from_html", lambda html, url: ("", html))
+    _, text, reason = resolve.extract_article("https://example.com/a")
+    assert reason == ""
+    assert "We\u2019ll" in text
+
+
+###############################################################################
+# Re-decoding stored pages
+###############################################################################
+
+
+GARBLED = "We\u00e2ll ship it. It\u00e2s done. Don\u00e2t wait."
+CLEAN = "We\u2019ll ship it. It\u2019s done. Don\u2019t wait."
+
+
+def test_redecode_replaces_garbled_text_and_keeps_the_stored_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "resolve_link",
+                        lambda link, post_lookup=None: {**link, "status": "verified", "text": CLEAN})
+    record = {"id": "1", "links": [make_link(status="verified", text=GARBLED)]}
+    fixed, replaced = resolve.redecode_record(record)
+    assert replaced == 1
+    assert fixed["links"][0]["text"] == CLEAN
+    assert fixed["links"][0]["mis_decoded_text"] == GARBLED
+
+
+def test_redecode_keeps_stored_text_when_the_refetch_is_no_cleaner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "resolve_link",
+                        lambda link, post_lookup=None: {**link, "status": "verified", "text": GARBLED})
+    record = {"id": "1", "links": [make_link(status="verified", text=GARBLED)]}
+    fixed, replaced = resolve.redecode_record(record)
+    assert replaced == 0
+    assert fixed["links"][0]["text"] == GARBLED
+
+
+def test_redecode_keeps_stored_text_when_the_refetch_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "resolve_link",
+                        lambda link, post_lookup=None: {**link, "status": "unresolved", "text": ""})
+    record = {"id": "1", "links": [make_link(status="verified", text=GARBLED)]}
+    fixed, replaced = resolve.redecode_record(record)
+    assert replaced == 0
+    assert fixed["links"][0]["text"] == GARBLED
+    assert fixed["links"][0]["status"] == "verified"
+
+
+def test_redecode_never_refetches_a_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(link: dict, post_lookup: dict | None = None) -> dict:
+        raise AssertionError("a PDF was re-fetched")
+    monkeypatch.setattr(resolve, "resolve_link", refuse)
+    record = {"id": "1", "links": [make_link("https://arxiv.org/pdf/2611.0001v1",
+                                             status="verified", text="Ng\u00e2n V\u0169")]}
+    _, replaced = resolve.redecode_record(record)
+    assert replaced == 0
+
+
+def test_redecode_leaves_clean_text_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(link: dict, post_lookup: dict | None = None) -> dict:
+        raise AssertionError("a clean page was re-fetched")
+    monkeypatch.setattr(resolve, "resolve_link", refuse)
+    record = {"id": "1", "links": [make_link(status="verified", text=CLEAN)]}
+    _, replaced = resolve.redecode_record(record)
+    assert replaced == 0

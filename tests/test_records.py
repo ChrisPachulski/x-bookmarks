@@ -521,3 +521,20 @@ def test_thread_under_another_authors_post_starts_at_the_first_own_reply() -> No
                                      found, root, False)
     assert ids(thread) == ["101", "102"]
     assert thread["status"] == "verified"
+
+
+###############################################################################
+# Mis-decoded text
+###############################################################################
+
+
+def test_mis_decoded_count_is_zero_for_clean_english() -> None:
+    assert records.mis_decoded_count("We\u2019ll ship it \u2014 caf\u00e9 too.") == 0
+
+
+def test_mis_decoded_count_flags_a_stripped_apostrophe() -> None:
+    assert records.mis_decoded_count("We\u00e2ll ship it. Don\u00e2t wait.") == 2
+
+
+def test_mis_decoded_count_flags_a_non_breaking_space_pair() -> None:
+    assert records.mis_decoded_count("Celso Martinho,\u00c2\u00a0Gabriel") == 1
