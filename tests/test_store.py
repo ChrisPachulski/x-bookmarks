@@ -300,6 +300,34 @@ def test_a_shorter_reresolution_does_not_replace_longer_verified_content(root: P
     assert stored["text"] == "the full body as first retrieved"
 
 
+GARBLED = "We\u00e2ll ship it. It\u00e2s done. Don\u00e2t wait. " * 20
+CLEAN = "We\u2019ll ship it. It\u2019s done. Don\u2019t wait. " * 20
+
+
+def test_a_redecoded_page_replaces_its_longer_mojibake(root: Path) -> None:
+    store.put_record(root, make_record("1", links=[
+        make_link("https://example.com/a", status="verified", text=GARBLED + "xx")]))
+    store.put_record(root, make_record("1", links=[
+        make_link("https://example.com/a", status="verified", text=CLEAN)]))
+    assert store.read_record(root, "1")["links"][0]["text"] == CLEAN
+
+
+def test_a_mojibake_copy_never_replaces_a_redecoded_page(root: Path) -> None:
+    store.put_record(root, make_record("1", links=[
+        make_link("https://example.com/a", status="verified", text=CLEAN)]))
+    store.put_record(root, make_record("1", links=[
+        make_link("https://example.com/a", status="verified", text=GARBLED + "a longer tail")]))
+    assert store.read_record(root, "1")["links"][0]["text"] == CLEAN
+
+
+def test_a_much_shorter_clean_refetch_does_not_replace_stored_mojibake(root: Path) -> None:
+    store.put_record(root, make_record("1", links=[
+        make_link("https://example.com/a", status="verified", text=GARBLED)]))
+    store.put_record(root, make_record("1", links=[
+        make_link("https://example.com/a", status="verified", text="Access denied.")]))
+    assert store.read_record(root, "1")["links"][0]["text"] == GARBLED
+
+
 ###############################################################################
 # Repair -- bare-link X-post links
 ###############################################################################
