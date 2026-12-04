@@ -280,6 +280,8 @@ MAX_THREAD_SEARCHES = 50
 THREAD_TWEET_FIELDS = [
     "id", "text", "created_at", "author_id", "conversation_id",
     "referenced_tweets", "note_tweet",
+    # Links in later thread posts; without it they are text-only t.co.
+    "entities",
 ]
 
 

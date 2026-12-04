@@ -66,7 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
              "earlier builds), then re-resolve them through the API; also "
              "relabel stored pages that are only a notice to AI agents and "
              "derive every record's status again (both without network); "
-             "re-fetch pages stored with the wrong charset")
+             "re-fetch pages stored with the wrong charset; add links found in "
+             "stored thread and quoted posts")
 
     run_parser = subparsers.add_parser("run", help="fetch then resolve")
     run_parser.add_argument("--max-pages", type=int, default=None)
@@ -267,7 +268,7 @@ def command_resolve(root: Path, resolve_all: bool, limit: int | None) -> int:
                   f"{walk['lookups']} posts looked up, "
                   f"{len(threads)} recorded")
     pending = [
-        {**record, "thread": threads[record["id"]]}
+        records.with_thread(record, threads[record["id"]])
         if record["id"] in threads else record
         for record in pending
     ]
@@ -314,6 +315,23 @@ def command_redecode(root: Path) -> int:
     return repaired
 
 
+def command_backfill_post_links(root: Path) -> tuple[int, int]:
+    """Add links found in stored thread and quoted posts. Returns (records, links)."""
+    touched = added = 0
+    for record in list(store.iter_records(root)):
+        if record.get("source") != records.X_SOURCE:
+            continue
+        try:
+            linked, count = resolve.backfill_post_links(record)
+            if count:
+                store.put_record(root, linked)
+                touched += 1
+                added += count
+        except Exception as exc:
+            print(f"FAILED to add post links to {record.get('id')}: {exc}", file=sys.stderr)
+    return touched, added
+
+
 def command_threads(root: Path, ids: list[str], limit: int) -> int:
     """Walk same-author threads for bookmarks already in the store.
 
@@ -344,7 +362,7 @@ def command_threads(root: Path, ids: list[str], limit: int) -> int:
         if thread is None:
             continue
         try:
-            store.put_record(root, {**record, "thread": thread})
+            store.put_record(root, records.with_thread(record, thread))
         except Exception as exc:
             persist_failures.append(record["id"])
             print(f"FAILED to persist {record['id']}: {exc}", file=sys.stderr)
@@ -413,6 +431,9 @@ def dispatch(args: argparse.Namespace) -> int:
             redecoded = command_redecode(root)
             print(f"re-decoded {redecoded} records whose stored pages were "
                   "read with the wrong charset")
+            linked, added = command_backfill_post_links(root)
+            print(f"added {added} links found in thread and quoted posts "
+                  f"to {linked} records")
         return command_resolve(root, args.all, args.limit)
 
     if args.command == "run":

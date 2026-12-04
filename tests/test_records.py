@@ -538,3 +538,63 @@ def test_mis_decoded_count_flags_a_stripped_apostrophe() -> None:
 
 def test_mis_decoded_count_flags_a_non_breaking_space_pair() -> None:
     assert records.mis_decoded_count("Celso Martinho,\u00c2\u00a0Gabriel") == 1
+
+
+
+###############################################################################
+# Bot checks and links in thread and quoted posts
+###############################################################################
+
+
+BOT_PAGE = ("Prove your humanity\nWe’re committed to safety and security. But not "
+            "for bots. Complete the challenge below and let us know you’re a real person.")
+
+
+def test_reddit_challenge_page_is_a_bot_check() -> None:
+    assert records.is_bot_check(BOT_PAGE)
+
+
+def test_long_article_that_mentions_a_bot_check_is_not_one() -> None:
+    assert not records.is_bot_check("Prove your humanity, they said. " + "word " * 1000)
+
+
+def test_derive_holds_a_verified_bot_check_link_at_blocked() -> None:
+    link = {"short_url": "s", "status": "verified", "text": BOT_PAGE, "reason": ""}
+    derived = records.derive_status({"id": "1", "links": [link], "media": []})
+    assert derived["links"][0]["status"] == "blocked"
+    assert derived["links"][0]["reason"] == records.BOT_CHECK_REASON
+    assert derived["resolve_status"] == "blocked"
+
+
+def test_build_record_adds_links_from_the_quoted_post() -> None:
+    tweet = {"id": "1", "text": "look", "referenced_tweets": [{"type": "quoted", "id": "2"}]}
+    quoted = {"id": "2", "text": "spec https://t.co/s", "entities": {"urls": [
+        {"url": "https://t.co/s", "expanded_url": "https://spec.example/osc"},
+        {"url": "https://t.co/p", "expanded_url": "https://x.com/m/status/2/photo/1"}]}}
+    record = records.build_record(tweet, {"tweets": {"2": quoted}}, RETRIEVED_AT)
+    assert [(link["expanded_url"], link.get("from_post")) for link in record["links"]] == [
+        ("https://spec.example/osc", "2")]
+
+
+def test_with_thread_adds_links_from_other_posts_in_the_thread() -> None:
+    link = {"short_url": "https://t.co/d", "expanded_url": "https://docs.example/a",
+            "status": "pending", "from_post": "3"}
+    thread = {"status": "verified", "posts": [{"id": "1", "text": "a"},
+                                              {"id": "3", "text": "docs", "links": [link]}]}
+    joined = records.with_thread({"id": "1", "links": []}, thread)
+    assert joined["links"] == [link]
+
+
+def test_with_thread_does_not_add_a_link_already_on_the_record() -> None:
+    link = {"short_url": "https://t.co/d", "expanded_url": "https://docs.example/a"}
+    thread = {"posts": [{"id": "3", "text": "docs", "links": [{**link, "from_post": "3"}]}]}
+    joined = records.with_thread({"id": "1", "links": [link]}, thread)
+    assert joined["links"] == [link]
+
+
+def test_unlinked_post_urls_skips_the_bookmark_and_known_links() -> None:
+    record = {"id": "1", "links": [{"short_url": "https://t.co/known"}],
+              "thread": {"posts": [{"id": "1", "text": "https://t.co/own"},
+                                   {"id": "3", "text": "https://t.co/known https://t.co/new"}]},
+              "referenced": []}
+    assert records.unlinked_post_urls(record) == [("3", "https://t.co/new")]

@@ -12,20 +12,25 @@ Every failure is per-item and non-fatal. One dead link must not cost a run.
 
 import logging
 import re
-from typing import Any
+from typing import Any, TypedDict
 
 from .records import (
     AGENT_NOTICE_REASON,
+    BOT_CHECK_REASON,
     BookmarkRecord,
     LinkRecord,
     classify_link,
+    add_links,
     derive_status,
     is_agent_notice,
+    is_bot_check,
     is_bare_link,
     is_x_article,
     mis_decoded_count,
     record_status,
     status_id_from_x_url,
+    post_body,
+    unlinked_post_urls,
     url_host,
 )
 
@@ -38,12 +43,18 @@ MAX_TEXT_CHARS = 400_000
 # controllable content; an unbounded read lets one link exhaust memory.
 MAX_FETCH_BYTES = 25_000_000
 
+# Markdown first: sites behind Cloudflare's Markdown for Agents serve the page
+# as clean Markdown with a declared charset; everyone else ignores it.
+ACCEPT_MARKDOWN_FIRST = "text/markdown, text/html;q=0.9, */*;q=0.8"
+
 # A browser-ish agent: a bare python-requests UA is refused by a meaningful
 # share of publishers before any paywall logic runs.
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
 )
+
+EXPANDER_AGENT = "x-bookmarks/1.0"
 
 # `v` may sit anywhere in the query string (watch?feature=...&v=...), and
 # hosts arrive in mixed case; both forms are real bookmarks.
@@ -142,9 +153,62 @@ def body_encoding(payload: bytes, content_type: str) -> str:
     return "utf-8"
 
 
+def undo_mis_decoding(text: str) -> str:
+    """The text re-read as UTF-8 when it is UTF-8 that was decoded as cp1252 or Latin-1."""
+    # A server that declares the wrong charset gets past body_encoding; real
+    # text almost never survives cp1252-encode then UTF-8-decode, so a clean
+    # page comes back unchanged.
+    marks = mis_decoded_count(text)
+    if not marks:
+        return text
+    for codec in ("cp1252", "latin-1"):
+        try:
+            fixed = text.encode(codec).decode("utf-8")
+        except UnicodeError:
+            continue
+        if mis_decoded_count(fixed) < marks:
+            return fixed
+    return text
+
+
+def persistable(text: str) -> str:
+    """The text with surrogate pairs joined and lone surrogates replaced."""
+    # pypdf emits math alphanumerics as UTF-16 halves, which the UTF-8 write
+    # of the record refuses; the record then stayed pending forever.
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def clean_text(text: str) -> str:
+    """Our own clean-up, applied whatever format the site served."""
+    return persistable(undo_mis_decoding(text))
+
+
+_FRONT_MATTER_TITLE = re.compile(r"\A---\s*\n(?:.*\n)*?title:\s*[\"']?(.+?)[\"']?\s*\n", re.M)
+_MARKDOWN_HEADING = re.compile(r"^#\s+(.+)$", re.M)
+
+
+def markdown_title(text: str) -> str:
+    """Title from YAML front matter, else the first level-one heading."""
+    match = _FRONT_MATTER_TITLE.search(text) or _MARKDOWN_HEADING.search(text)
+    return match.group(1).strip() if match else ""
+
+
 ###############################################################################
 # Link expansion
 ###############################################################################
+
+
+def unwrap_login_redirect(url: str) -> str:
+    """The X page a login wall was guarding, else the URL unchanged."""
+    # A logged-out fetch of an X Article lands on the login flow with the
+    # Article's path in redirect_after_login.
+    from urllib.parse import parse_qs, unquote, urlsplit
+
+    parts = urlsplit(url)
+    if url_host(url) not in ("x.com", "twitter.com") or not parts.path.startswith(("/i/jf/", "/i/flow/")):
+        return url
+    target = (parse_qs(parts.query).get("redirect_after_login") or [""])[0]
+    return f"https://x.com{unquote(target)}" if target.startswith("/") else url
 
 
 def expand_url(url: str) -> tuple[str, str]:
@@ -158,12 +222,15 @@ def expand_url(url: str) -> tuple[str, str]:
     """
     import requests
 
+    # t.co answers a browser with a 200 page that redirects by script, and
+    # anything else with a real 301.
+    agent = EXPANDER_AGENT if url_host(url) == "t.co" else USER_AGENT
     try:
         with requests.get(
             url, allow_redirects=True, timeout=REQUEST_TIMEOUT,
-            headers={"User-Agent": USER_AGENT}, stream=True,
+            headers={"User-Agent": agent}, stream=True,
         ) as response:
-            return str(response.url), ""
+            return unwrap_login_redirect(str(response.url)), ""
     except Exception as exc:
         return url, f"{type(exc).__name__}: {exc}"
 
@@ -173,6 +240,47 @@ def expand_url(url: str) -> tuple[str, str]:
 ###############################################################################
 
 
+class PageBody(TypedDict):
+    status: int
+    content_type: str
+    payload: bytes
+    truncated: bool
+    reason: str  # why there is no body, else empty
+
+
+def fetch_page(url: str, accept: str) -> PageBody:
+    """GET one page, reading the body only when it is text or PDF."""
+    import requests
+
+    try:
+        with requests.get(
+            url, timeout=REQUEST_TIMEOUT,
+            headers={"User-Agent": USER_AGENT, "Accept": accept}, stream=True,
+        ) as response:
+            status = response.status_code
+            content_type = (response.headers.get("content-type") or "").lower()
+            is_pdf = ("pdf" in content_type
+                      or url.lower().split("?", 1)[0].endswith(".pdf"))
+            reason = ""
+            if status in (402, 451):
+                reason = f"paywalled or legally blocked (HTTP {status})"
+            elif status in (401, 403):
+                reason = f"access denied (HTTP {status})"
+            elif status >= 400:
+                reason = f"HTTP {status}"
+            elif not is_pdf and "html" not in content_type and "text" not in content_type:
+                reason = f"not a text document ({content_type or 'unknown type'})"
+            if reason:
+                return PageBody(status=status, content_type=content_type,
+                                payload=b"", truncated=False, reason=reason)
+            payload, truncated = read_capped(response)
+            return PageBody(status=status, content_type=content_type,
+                            payload=payload, truncated=truncated, reason="")
+    except Exception as exc:
+        return PageBody(status=0, content_type="", payload=b"", truncated=False,
+                        reason=f"fetch failed: {type(exc).__name__}: {exc}")
+
+
 def extract_article(url: str) -> tuple[str, str, str]:
     """Fetch and extract readable article text.
 
@@ -180,29 +288,14 @@ def extract_article(url: str) -> tuple[str, str, str]:
     the page fetched cleanly but held no extractable article body -- which is
     a real outcome for video pages and app shells, not an error.
     """
-    import requests
-
-    try:
-        with requests.get(
-            url, timeout=REQUEST_TIMEOUT,
-            headers={"User-Agent": USER_AGENT}, stream=True,
-        ) as response:
-            if response.status_code == 402 or response.status_code == 451:
-                return "", "", f"paywalled or legally blocked (HTTP {response.status_code})"
-            if response.status_code in (401, 403):
-                return "", "", f"access denied (HTTP {response.status_code})"
-            if response.status_code >= 400:
-                return "", "", f"HTTP {response.status_code}"
-
-            content_type = (response.headers.get("content-type") or "").lower()
-            is_pdf = ("pdf" in content_type
-                      or url.lower().split("?", 1)[0].endswith(".pdf"))
-            if not is_pdf and "html" not in content_type and "text" not in content_type:
-                return "", "", f"not a text document ({content_type or 'unknown type'})"
-
-            payload, truncated = read_capped(response)
-    except Exception as exc:
-        return "", "", f"fetch failed: {type(exc).__name__}: {exc}"
+    page = fetch_page(url, ACCEPT_MARKDOWN_FIRST)
+    if page["status"] in (406, 415):
+        # A server that refuses the Markdown preference instead of ignoring it.
+        page = fetch_page(url, "*/*")
+    if page["reason"]:
+        return "", "", page["reason"]
+    content_type, payload, truncated = page["content_type"], page["payload"], page["truncated"]
+    is_pdf = "pdf" in content_type or url.lower().split("?", 1)[0].endswith(".pdf")
 
     # A bookmarked PDF is a paper or a writeup -- squarely the kind of thing
     # this pipeline exists to capture, so it gets extracted rather than
@@ -211,13 +304,16 @@ def extract_article(url: str) -> tuple[str, str, str]:
         if truncated:
             return "", "", f"PDF larger than the {MAX_FETCH_BYTES} byte cap"
         text, reason = extract_pdf(payload)
-        return "", text[:MAX_TEXT_CHARS], reason
+        return "", persistable(text)[:MAX_TEXT_CHARS], reason
 
     if truncated:
         log.warning("body of %s truncated at %d bytes", url, MAX_FETCH_BYTES)
-    html = payload.decode(body_encoding(payload, content_type), errors="replace")
-    title, text = extract_from_html(html, url)
-    return title, text[:MAX_TEXT_CHARS], ""
+    body = payload.decode(body_encoding(payload, content_type), errors="replace")
+    if "markdown" in content_type:
+        text = clean_text(body)
+        return markdown_title(text), text[:MAX_TEXT_CHARS], ""
+    title, text = extract_from_html(body, url)
+    return title, clean_text(text)[:MAX_TEXT_CHARS], ""
 
 
 def extract_pdf(payload: bytes) -> tuple[str, str]:
@@ -427,7 +523,9 @@ def resolve_link(
     title, text, reason = extract_article(final_url)
     if title and not resolved.get("title"):
         resolved["title"] = title
-    if text and is_agent_notice(text):
+    if text and is_bot_check(text):
+        resolved.update(status="blocked", text=text, reason=BOT_CHECK_REASON)
+    elif text and is_agent_notice(text):
         # Raw text is kept -- it is what the page served -- but it is not the
         # page, so it reads as partial rather than retrieved.
         resolved.update(status="inferred", text=text, reason=AGENT_NOTICE_REASON)
@@ -520,6 +618,14 @@ def resolve_record(
         if keep_settled and link.get("status") == "verified" and link.get("text"):
             out.append(link)
             continue
+        # A quoted post's Article link points at the body that post already
+        # carries on this record (the fetch returns article.plain_text).
+        quoted_body = (post_body(record, link["from_post"])
+                       if link.get("from_post") and is_x_article(link.get("expanded_url") or "")
+                       else "")
+        if quoted_body:
+            out.append({**link, "status": "verified", "text": quoted_body, "reason": ""})  # type: ignore[arg-type]
+            continue
         if is_x_article(link.get("expanded_url") or "") and article.get("text"):
             out.append({  # type: ignore[arg-type]
                 **link,
@@ -565,6 +671,27 @@ def redecode_record(
         else:
             links.append(link)
     return derive_status({**record, "links": links}), replaced  # type: ignore[return-value]
+
+
+def backfill_post_links(record: BookmarkRecord) -> tuple[BookmarkRecord, int]:
+    """Add pending links for t.co URLs in thread and quoted posts. Returns (record, added)."""
+    # Stored posts kept only their text, so each t.co is expanded to learn
+    # where it goes; one that lands on its own post is a media placeholder.
+    record_id = str(record.get("id") or "")
+    found: list[LinkRecord] = []
+    for post_id, short in unlinked_post_urls(record):
+        final, _ = expand_url(short)
+        kind = classify_link(final)
+        if kind == "x_post" and status_id_from_x_url(final) in (post_id, record_id):
+            continue
+        found.append(LinkRecord(short_url=short, expanded_url=final, display_url="",
+                                kind=kind, status="pending", reason="", title="",
+                                text="", from_post=post_id))
+    links = add_links(list(record.get("links") or []), found)
+    added = len(links) - len(record.get("links") or [])
+    if not added:
+        return record, 0
+    return derive_status({**record, "links": links}), added  # type: ignore[return-value]
 
 
 def resolve_records(
