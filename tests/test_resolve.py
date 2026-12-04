@@ -648,3 +648,161 @@ def test_redecode_leaves_clean_text_alone(monkeypatch: pytest.MonkeyPatch) -> No
     record = {"id": "1", "links": [make_link(status="verified", text=CLEAN)]}
     _, replaced = resolve.redecode_record(record)
     assert replaced == 0
+
+
+
+###############################################################################
+# Persistable text and our own clean-up
+###############################################################################
+
+
+def test_persistable_joins_a_surrogate_pair_into_one_character() -> None:
+    assert resolve.persistable("x 𝐀 y") == "x \U0001d400 y"
+
+
+def test_persistable_replaces_a_lone_surrogate_so_the_text_encodes() -> None:
+    text = resolve.persistable("x \ud835 y")
+    assert text.encode("utf-8") == "x � y".encode("utf-8")
+
+
+def test_text_decoded_with_the_wrong_declared_charset_is_repaired() -> None:
+    garbled = "We’ll ship it.".encode("utf-8").decode("cp1252")
+    assert resolve.undo_mis_decoding(garbled) == "We’ll ship it."
+
+
+def test_real_accented_text_is_left_alone_by_the_clean_up() -> None:
+    assert resolve.undo_mis_decoding("Ngân Vũ") == "Ngân Vũ"
+
+
+###############################################################################
+# Markdown first
+###############################################################################
+
+
+def fake_get(monkeypatch: pytest.MonkeyPatch, replies: dict[str, tuple[int, str, bytes]]) -> list[str]:
+    """Patch requests.get to answer by Accept header; returns the Accept values sent."""
+    import contextlib
+    import types
+
+    import requests
+
+    sent: list[str] = []
+
+    def get(url: str, **kwargs: object) -> contextlib.nullcontext:
+        accept = kwargs["headers"]["Accept"]  # type: ignore[index]
+        sent.append(accept)
+        status, content_type, body = replies[accept]
+        return contextlib.nullcontext(types.SimpleNamespace(
+            status_code=status, headers={"content-type": content_type}, url=url,
+            iter_content=lambda chunk_size: iter([body])))
+    monkeypatch.setattr(requests, "get", get)
+    return sent
+
+
+def test_article_fetch_asks_for_markdown_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = fake_get(monkeypatch, {resolve.ACCEPT_MARKDOWN_FIRST: (200, "text/html", b"<p>x</p>")})
+    monkeypatch.setattr(resolve, "extract_from_html", lambda html, url: ("", "x"))
+    resolve.extract_article("https://example.com/a")
+    assert sent == [resolve.ACCEPT_MARKDOWN_FIRST]
+
+
+def test_markdown_reply_is_stored_raw_with_its_front_matter_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = "---\ntitle: Search for Agents\n---\n\n# Search for Agents\n\nWe’ll index it.".encode("utf-8")
+    fake_get(monkeypatch, {resolve.ACCEPT_MARKDOWN_FIRST: (200, "text/markdown; charset=utf-8", body)})
+    def refuse(html: str, url: str) -> tuple[str, str]:
+        raise AssertionError("Markdown went through the HTML extractor")
+    monkeypatch.setattr(resolve, "extract_from_html", refuse)
+    title, text, reason = resolve.extract_article("https://example.com/a")
+    assert (title, reason) == ("Search for Agents", "")
+    assert text == body.decode("utf-8")
+
+
+def test_markdown_reply_is_cleaned_like_any_other_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = "# T\n\nWe’ll index it.".encode("utf-8")
+    fake_get(monkeypatch, {resolve.ACCEPT_MARKDOWN_FIRST: (200, "text/markdown; charset=iso-8859-1", body)})
+    _, text, _ = resolve.extract_article("https://example.com/a")
+    assert "We’ll" in text
+
+
+def test_server_refusing_the_markdown_preference_is_asked_again_for_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = fake_get(monkeypatch, {resolve.ACCEPT_MARKDOWN_FIRST: (406, "text/plain", b""),
+                                  "*/*": (200, "text/html", b"<p>x</p>")})
+    monkeypatch.setattr(resolve, "extract_from_html", lambda html, url: ("", "page"))
+    _, text, reason = resolve.extract_article("https://example.com/a")
+    assert sent == [resolve.ACCEPT_MARKDOWN_FIRST, "*/*"]
+    assert (text, reason) == ("page", "")
+
+
+###############################################################################
+# Bot checks
+###############################################################################
+
+
+def test_bot_check_page_resolves_blocked_with_its_text_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = "Prove your humanity\nWe\u2019re committed to safety and security. But not for bots. Complete the challenge below and let us know you\u2019re a real person."
+    monkeypatch.setattr(resolve, "expand_url", lambda url: (url, ""))
+    monkeypatch.setattr(resolve, "extract_article", lambda url: ("", bot, ""))
+    link = resolve.resolve_link(make_link("https://www.reddit.com/r/x/comments/1/a/"))
+    assert (link["status"], link["text"]) == ("blocked", bot)
+    assert link["reason"]
+
+
+###############################################################################
+# Links in thread and quoted posts
+###############################################################################
+
+
+def test_backfill_adds_a_link_found_in_a_quoted_post(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "expand_url", lambda url: ("https://spec.example/osc", ""))
+    record = {"id": "1", "links": [], "referenced": [
+        {"type": "quoted", "id": "2", "text": "the spec https://t.co/abc", "author_username": "m"}]}
+    linked, added = resolve.backfill_post_links(record)
+    assert added == 1
+    assert linked["links"][0]["expanded_url"] == "https://spec.example/osc"
+    assert linked["links"][0]["from_post"] == "2"
+    assert linked["resolve_status"] == "pending"
+
+
+def test_backfill_drops_a_quoted_posts_link_to_its_own_media(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "expand_url",
+                        lambda url: ("https://x.com/m/status/2/photo/1", ""))
+    record = {"id": "1", "links": [], "referenced": [
+        {"type": "quoted", "id": "2", "text": "look https://t.co/pic", "author_username": "m"}]}
+    _, added = resolve.backfill_post_links(record)
+    assert added == 0
+
+
+
+def test_tco_link_is_expanded_without_a_browser_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    import types
+
+    import requests
+
+    agents: list[str] = []
+
+    def get(url: str, **kwargs: object) -> contextlib.nullcontext:
+        agents.append(kwargs["headers"]["User-Agent"])  # type: ignore[index]
+        return contextlib.nullcontext(types.SimpleNamespace(url="https://docs.example/a"))
+    monkeypatch.setattr(requests, "get", get)
+    assert resolve.expand_url("https://t.co/abc") == ("https://docs.example/a", "")
+    assert agents == [resolve.EXPANDER_AGENT]
+
+
+
+def test_login_wall_redirect_is_unwrapped_to_the_article_it_guards() -> None:
+    url = ("https://x.com/i/jf/onboarding/web?redirect_after_login="
+           "%2Fi%2Farticle%2F2070855605041152000&mode=login")
+    assert resolve.unwrap_login_redirect(url) == "https://x.com/i/article/2070855605041152000"
+
+
+
+def test_quoted_article_link_is_satisfied_from_the_quoted_posts_stored_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(link: dict, post_lookup: dict | None = None) -> dict:
+        raise AssertionError("an Article link was fetched")
+    monkeypatch.setattr(resolve, "resolve_link", refuse)
+    link = make_link("https://x.com/i/article/99", kind="x_post", from_post="2")
+    record = {"id": "1", "links": [link], "media": [],
+              "referenced": [{"type": "quoted", "id": "2", "text": "Title\n\nThe whole body."}]}
+    resolved = resolve.resolve_record(record)
+    assert (resolved["links"][0]["status"], resolved["links"][0]["text"]) == ("verified", "Title\n\nThe whole body.")

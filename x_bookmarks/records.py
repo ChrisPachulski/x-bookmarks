@@ -39,6 +39,9 @@ class LinkRecord(TypedDict):
     # A page first stored with the wrong charset, kept after the re-fetch
     # that replaced it.
     mis_decoded_text: NotRequired[str]
+    # Id of the thread post or quoted post the link was found in; absent for
+    # links on the bookmarked post itself.
+    from_post: NotRequired[str]
 
 
 class AuthorRecord(TypedDict):
@@ -87,6 +90,7 @@ class ThreadPostRecord(TypedDict):
     id: str
     text: str
     created_at: str
+    links: NotRequired[list[LinkRecord]]  # from the post's entities, when fetched with them
 
 
 class ThreadRecord(TypedDict):
@@ -219,12 +223,47 @@ def is_agent_notice(text: str) -> bool:
 _MIS_DECODED = re.compile(
     "\u00c2[\u0080-\u00bf\\s]|\u00c3[\u0080-\u00bf]|\u00e2[\u0080-\u00bf]"
     "|(?<=[A-Za-z])\u00e2(?=[a-z])"
+    # The same bytes read as cp1252, where 80-9F are letters, not controls.
+    "|\u00e2\u20ac|\u00c3[\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u2018-\u203a\u20ac\u2122]"
 )
 
 
 def mis_decoded_count(text: str) -> int:
     """How many marks of UTF-8 decoded as Latin-1 the text carries."""
     return len(_MIS_DECODED.findall(text or ""))
+
+
+# Reddit answers a plain fetch with this challenge page, at HTTP 200.
+_BOT_CHECK = re.compile(
+    r"prove your humanity|committed to safety and security\W+but not for bots"
+    r"|let us know you\W{0,3}re a real person",
+    re.I,
+)
+BOT_CHECK_MAX_CHARS = 2_000
+BOT_CHECK_REASON = (
+    "the site served a bot check instead of the page; kept raw, but the page "
+    "itself was not captured"
+)
+
+
+def is_bot_check(text: str) -> bool:
+    """True when extracted page text is only a bot-check challenge."""
+    text = text or ""
+    return len(text) <= BOT_CHECK_MAX_CHARS and bool(_BOT_CHECK.search(text))
+
+
+def settle_link(link: dict[str, Any]) -> dict[str, Any]:
+    """The link, held below verified when its text is a notice or a bot check."""
+    # Applied on every derive, so a copy imported from another machine that
+    # still reads verified is corrected on arrival.
+    if link.get("status") != "verified":
+        return link
+    text = link.get("text") or ""
+    if is_bot_check(text):
+        return {**link, "status": "blocked", "reason": BOT_CHECK_REASON}
+    if is_agent_notice(text):
+        return {**link, "status": "inferred", "reason": AGENT_NOTICE_REASON}
+    return link
 
 
 def playable_url(item: dict[str, Any]) -> str:
@@ -373,7 +412,8 @@ def derive_status(record: dict[str, Any]) -> dict[str, Any]:
     """
     media = [{**item, "reason": media_gap(item)}
              for item in (record.get("media") or [])]
-    derived = {**record, "media": media}
+    links = [settle_link(link) for link in (record.get("links") or [])]
+    derived = {**record, "media": media, "links": links}
     derived["resolve_status"] = rollup_status(derived)
     return derived
 
@@ -410,7 +450,7 @@ def build_author(tweet: dict[str, Any], users: dict[str, dict[str, Any]]) -> Aut
     )
 
 
-def build_links(tweet: dict[str, Any]) -> list[LinkRecord]:
+def build_links(tweet: dict[str, Any], from_post: str = "") -> list[LinkRecord]:
     """Extract outbound links, dropping X's own self-referential media links.
 
     Every tweet carrying media also carries a t.co link back to itself; those
@@ -436,7 +476,7 @@ def build_links(tweet: dict[str, Any]) -> list[LinkRecord]:
         if kind == "x_post" and f"/status/{tweet.get('id')}" in expanded:
             continue
         seen.add(expanded)
-        links.append(LinkRecord(
+        link = LinkRecord(
             short_url=str(entry.get("url") or ""),
             expanded_url=expanded,
             display_url=str(entry.get("display_url") or ""),
@@ -445,8 +485,84 @@ def build_links(tweet: dict[str, Any]) -> list[LinkRecord]:
             reason="",
             title=str(entry.get("title") or ""),
             text="",
-        ))
+        )
+        if from_post:
+            link["from_post"] = from_post
+        links.append(link)
     return links
+
+
+def add_links(links: list[LinkRecord], extra: list[LinkRecord]) -> list[LinkRecord]:
+    """The links with every extra one not already present by short or expanded URL."""
+    seen = {key for link in links
+            for key in (link.get("short_url"), link.get("expanded_url")) if key}
+    out = list(links)
+    for link in extra:
+        keys = {key for key in (link.get("short_url"), link.get("expanded_url")) if key}
+        if keys and not keys & seen:
+            out.append(link)
+            seen |= keys
+    return out
+
+
+def referenced_links(
+    tweet: dict[str, Any], lookups: dict[str, dict[str, Any]],
+) -> list[LinkRecord]:
+    """Outbound links inside the posts this tweet quotes, replies to, or reposts."""
+    tweets = lookups.get("tweets", {})
+    links: list[LinkRecord] = []
+    for reference in (tweet.get("referenced_tweets") or []):
+        reference_id = str(reference.get("id") or "")
+        source = tweets.get(reference_id)
+        if source:
+            links.extend(build_links(source, from_post=reference_id))
+    return links
+
+
+def thread_links(record: dict[str, Any]) -> list[LinkRecord]:
+    """Links carried on the record's thread posts, other than the bookmark itself."""
+    record_id = str(record.get("id") or "")
+    return [link
+            for post in ((record.get("thread") or {}).get("posts") or [])
+            if post.get("id") != record_id
+            for link in (post.get("links") or [])]
+
+
+_TCO = re.compile(r"https?://t\.co/[A-Za-z0-9]+")
+
+
+def unlinked_post_urls(record: dict[str, Any]) -> list[tuple[str, str]]:
+    """(post id, t.co URL) pairs in thread and referenced posts not yet on the record's links."""
+    record_id = str(record.get("id") or "")
+    known = {link.get("short_url") for link in (record.get("links") or [])}
+    posts = [*((record.get("thread") or {}).get("posts") or []),
+             *(record.get("referenced") or [])]
+    pairs: list[tuple[str, str]] = []
+    for post in posts:
+        post_id = str(post.get("id") or "")
+        if not post_id or post_id == record_id:
+            continue
+        for url in _TCO.findall(post.get("text") or ""):
+            if url not in known:
+                known.add(url)
+                pairs.append((post_id, url))
+    return pairs
+
+
+def post_body(record: dict[str, Any], post_id: str) -> str:
+    """Stored text of a quoted or thread post on the record, empty when not held or only a link."""
+    posts = [*(record.get("referenced") or []),
+             *((record.get("thread") or {}).get("posts") or [])]
+    text = next((str(post.get("text") or "") for post in posts
+                 if str(post.get("id") or "") == post_id), "")
+    return "" if is_bare_link(text) else text
+
+
+def with_thread(record: dict[str, Any], thread: dict[str, Any]) -> dict[str, Any]:
+    """The record carrying the thread and every new link its posts hold."""
+    joined = {**record, "thread": thread}
+    joined["links"] = add_links(list(record.get("links") or []), thread_links(joined))
+    return joined
 
 
 def build_media(tweet: dict[str, Any], media: dict[str, dict[str, Any]]) -> list[MediaRecord]:
@@ -525,7 +641,7 @@ def build_record(
         created_at=str(tweet.get("created_at") or ""),
         lang=str(tweet.get("lang") or ""),
         author=build_author(tweet, lookups.get("users", {})),
-        links=build_links(tweet),
+        links=add_links(build_links(tweet), referenced_links(tweet, lookups)),
         media=build_media(tweet, lookups.get("media", {})),
         metrics=dict(tweet.get("public_metrics") or {}),
         referenced=referenced,
@@ -623,11 +739,12 @@ def assemble_thread(
     for post in found:
         post_id = str(post.get("id") or "")
         if post_id:
-            nodes[post_id] = (
-                replied_to_id(post.get("referenced_tweets") or []),
-                ThreadPostRecord(id=post_id, text=post_text(post),
-                                 created_at=str(post.get("created_at") or "")),
-            )
+            entry = ThreadPostRecord(id=post_id, text=post_text(post),
+                                     created_at=str(post.get("created_at") or ""))
+            post_links = build_links(post, from_post=post_id)
+            if post_links:
+                entry["links"] = post_links
+            nodes[post_id] = (replied_to_id(post.get("referenced_tweets") or []), entry)
     root_is_own = (root is not None
                    and str(root.get("author_username") or "").lower() == author)
     if root is not None and root_is_own and conversation_id not in nodes:

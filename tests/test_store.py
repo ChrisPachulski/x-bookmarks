@@ -483,3 +483,13 @@ def test_rederive_leaves_a_complete_record_verified(tmp_path: Path) -> None:
                                               resolve_status="verified")])
     assert store.rederive_statuses(tmp_path) == 0
     assert store.read_record(tmp_path, "1")["resolve_status"] == "verified"
+
+
+
+def test_imported_verified_bot_check_copy_does_not_come_back_verified() -> None:
+    bot = ("Prove your humanity\nWe’re committed to safety and security. But not "
+           "for bots. Complete the challenge below and let us know you’re a real person.")
+    link = make_link("https://www.reddit.com/r/x/comments/1/a/", status="verified", text=bot)
+    stored = make_record(links=[{**link, "status": "blocked"}])
+    merged = store.merge_record(stored, make_record(links=[link]))
+    assert merged["links"][0]["status"] == "blocked"
