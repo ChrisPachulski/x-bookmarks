@@ -1,5 +1,8 @@
 """Resolution tests. Network is mocked; transform logic is tested directly."""
 
+from collections.abc import Iterator
+from typing import Any
+
 import pytest
 
 from x_bookmarks import resolve
@@ -806,3 +809,108 @@ def test_quoted_article_link_is_satisfied_from_the_quoted_posts_stored_body(monk
               "referenced": [{"type": "quoted", "id": "2", "text": "Title\n\nThe whole body."}]}
     resolved = resolve.resolve_record(record)
     assert (resolved["links"][0]["status"], resolved["links"][0]["text"]) == ("verified", "Title\n\nThe whole body.")
+
+
+###############################################################################
+# Per-host read caps
+###############################################################################
+
+ARXIV_SIZED_PDF = 30_000_000  # between MAX_FETCH_BYTES and the arxiv.org cap
+
+
+def serve_pdf(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    """Patch requests.get to answer every URL with a PDF body of size bytes."""
+    import contextlib
+    import types
+
+    import requests
+
+    def iter_content(chunk_size: int) -> Iterator[bytes]:
+        block = b"\0" * chunk_size
+        for _ in range(size // chunk_size):
+            yield block
+        if size % chunk_size:
+            yield block[:size % chunk_size]
+
+    response = types.SimpleNamespace(status_code=200, headers={"content-type": "application/pdf"},
+                                     iter_content=iter_content)
+
+    def get(*args: Any, **kwargs: Any) -> contextlib.nullcontext:
+        return contextlib.nullcontext(response)
+
+    monkeypatch.setattr(requests, "get", get)
+
+
+@pytest.mark.parametrize("url, cap", [
+    ("https://arxiv.org/pdf/2612.03311v2", 100_000_000),
+    ("https://export.arxiv.org/api/query", 100_000_000),
+    ("https://example.com/paper.pdf", resolve.MAX_FETCH_BYTES),
+    ("https://notarxiv.org/paper.pdf", resolve.MAX_FETCH_BYTES),
+])
+def test_fetch_cap_is_raised_only_for_arxiv_and_its_subdomains(url: str, cap: int) -> None:
+    assert resolve.fetch_cap(url) == cap
+
+
+def test_read_capped_honours_a_passed_cap() -> None:
+    import types
+
+    def iter_content(chunk_size: int) -> Iterator[bytes]:
+        return iter([b"x" * 64] * 5)
+
+    body, truncated = resolve.read_capped(types.SimpleNamespace(iter_content=iter_content), 100)
+    assert truncated is True and len(body) == 128
+
+
+def test_arxiv_pdf_between_the_two_caps_is_read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    serve_pdf(monkeypatch, ARXIV_SIZED_PDF)
+    page = resolve.fetch_page("https://arxiv.org/pdf/2612.03311v2", "*/*")
+    assert page["truncated"] is False and len(page["payload"]) == ARXIV_SIZED_PDF
+
+
+def test_pdf_of_the_same_size_from_another_host_is_over_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    serve_pdf(monkeypatch, ARXIV_SIZED_PDF)
+    _title, text, reason = resolve.extract_article("https://example.com/paper.pdf")
+    assert text == "" and reason == "PDF larger than the 25000000 byte cap"
+
+
+def test_pdf_cap_reason_states_the_cap_that_applied_to_its_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "HOST_FETCH_BYTES", {"arxiv.org": 1000})
+    serve_pdf(monkeypatch, 2000)
+    _title, _text, reason = resolve.extract_article("https://arxiv.org/pdf/2612.03311v2")
+    assert reason == "PDF larger than the 1000 byte cap"
+
+
+###############################################################################
+# Selecting records for a resolve run
+###############################################################################
+
+STORED_FOR_SELECTION: list[dict[str, Any]] = [
+    {"id": "a", "resolve_status": "verified"},
+    {"id": "b", "resolve_status": "pending"},
+    {"id": "c", "resolve_status": "unresolved"},
+]
+
+
+def test_select_named_ids_takes_them_whatever_their_status() -> None:
+    chosen, _absent = resolve.select_for_resolve(STORED_FOR_SELECTION, False, ["a", "c"], None)
+    assert [r["id"] for r in chosen] == ["a", "c"]
+
+
+def test_select_reports_named_ids_missing_from_the_store() -> None:
+    _chosen, absent = resolve.select_for_resolve(STORED_FOR_SELECTION, False, ["a", "zz"], None)
+    assert absent == ["zz"]
+
+
+def test_select_limit_applies_to_named_ids() -> None:
+    chosen, _absent = resolve.select_for_resolve(STORED_FOR_SELECTION, False, ["a", "b", "c"], 2)
+    assert [r["id"] for r in chosen] == ["a", "b"]
+
+
+def test_select_without_ids_takes_only_pending_records() -> None:
+    chosen, absent = resolve.select_for_resolve(STORED_FOR_SELECTION, False, [], None)
+    assert [r["id"] for r in chosen] == ["b"] and absent == []
+
+
+def test_select_without_ids_under_all_takes_every_record() -> None:
+    chosen, _absent = resolve.select_for_resolve(STORED_FOR_SELECTION, True, [], None)
+    assert [r["id"] for r in chosen] == ["a", "b", "c"]

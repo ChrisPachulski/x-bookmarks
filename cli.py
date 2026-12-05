@@ -3,6 +3,7 @@
     python cli.py auth                 one-time consent, stores a refresh token
     python cli.py fetch                pull bookmarks, no content resolution
     python cli.py resolve              resolve links already in the store
+    python cli.py resolve --id ID      resolve named records, whatever their status
     python cli.py run                  fetch then resolve
     python cli.py status               what is on disk right now
     python cli.py feeds                retrieve frontier sources (feeds.json)
@@ -60,6 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
                                      "never re-fetched")
     resolve_parser.add_argument("--limit", type=int, default=None,
                                 help="resolve at most N records this run")
+    resolve_parser.add_argument("--id", dest="ids", action="append", default=[],
+                                help="resolve only this record id, whatever its "
+                                     "status; links verified with text are "
+                                     "kept; repeatable")
     resolve_parser.add_argument(
         "--repair", action="store_true",
         help="reset X-post links holding only a URL (quoted Articles from "
@@ -153,6 +158,9 @@ def command_feeds(root: Path, sources_path: Path, only: list[str],
     for name, c in counts.items():
         flag = " FAILED" if c.get("failed") else (" skipped" if c.get("skipped") else "")
         print(f"  {name:36s} {c.get('items', 0):4d} items  {c.get('new', 0):4d} new{flag}")
+    for name, c in counts.items():
+        if c.get("empty"):
+            print(f"WARNING: {name} returned nothing to parse; its page or feed may have moved")
     print(f"feeds: {totals['total']} records, {totals['added']} new, "
           f"{totals['updated']} updated -- run `resolve` then `export`")
     return 0
@@ -216,14 +224,16 @@ def command_fetch(root: Path, max_pages: int | None, full: bool) -> fetch.FetchR
     return result
 
 
-def command_resolve(root: Path, resolve_all: bool, limit: int | None) -> int:
+def command_resolve(root: Path, resolve_all: bool, limit: int | None,
+                    ids: list[str] | None = None) -> int:
     """Resolve links for stored records, persisting each as it completes."""
-    pending = [
-        record for record in store.iter_records(root)
-        if resolve_all or record.get("resolve_status") in (None, "", "pending")
-    ]
-    if limit:
-        pending = pending[:limit]
+    # With ids, exactly those records whatever their status; links already
+    # verified with text are kept (skip_resolved), so only the rest is fetched.
+    pending, absent = resolve.select_for_resolve(store.iter_records(root), resolve_all,
+                                                 ids or [], limit)
+    for record_id in absent:
+        print(f"no stored record {record_id}", file=sys.stderr)
+    skip_resolved = bool(ids) or not resolve_all
 
     if not pending:
         print("Nothing to resolve. Use --all to re-resolve verified links.")
@@ -237,7 +247,7 @@ def command_resolve(root: Path, resolve_all: bool, limit: int | None) -> int:
     seeded = len(post_lookup)
 
     missing = resolve.missing_x_post_ids(pending, post_lookup,
-                                         skip_resolved=not resolve_all)
+                                         skip_resolved=skip_resolved)
     client = None
     if missing:
         client = fetch.build_client(auth.get_access_token())
@@ -288,7 +298,7 @@ def command_resolve(root: Path, resolve_all: bool, limit: int | None) -> int:
           f"({seeded} X posts seeded from quotes, {len(missing)} looked up)")
     resolve.resolve_records(
         pending,
-        skip_resolved=not resolve_all,
+        skip_resolved=skip_resolved,
         on_resolved=persist,
         post_lookup=post_lookup,
     )
@@ -434,7 +444,7 @@ def dispatch(args: argparse.Namespace) -> int:
             linked, added = command_backfill_post_links(root)
             print(f"added {added} links found in thread and quoted posts "
                   f"to {linked} records")
-        return command_resolve(root, args.all, args.limit)
+        return command_resolve(root, args.all, args.limit, args.ids)
 
     if args.command == "run":
         # Import first. A pulled database can hold bookmarks this machine has

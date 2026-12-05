@@ -12,6 +12,7 @@ Every failure is per-item and non-fatal. One dead link must not cost a run.
 
 import logging
 import re
+from collections.abc import Iterable, Sequence
 from typing import Any, TypedDict
 
 from .records import (
@@ -42,6 +43,9 @@ MAX_TEXT_CHARS = 400_000
 # Bound on how much of a response body is read. A bookmarked URL is attacker-
 # controllable content; an unbounded read lets one link exhaust memory.
 MAX_FETCH_BYTES = 25_000_000
+# Hosts (and their subdomains) whose documents run larger: arXiv PDFs with
+# figures pass 25 MB, and they are the papers this store exists to keep.
+HOST_FETCH_BYTES = {"arxiv.org": 100_000_000}
 
 # Markdown first: sites behind Cloudflare's Markdown for Agents serve the page
 # as clean Markdown with a declared charset; everyone else ignores it.
@@ -98,14 +102,24 @@ def is_private_host(host: str) -> bool:
     return False
 
 
-def read_capped(response: Any) -> tuple[bytes, bool]:
-    """Read a streamed response up to MAX_FETCH_BYTES. Returns (body, truncated)."""
+def fetch_cap(url: str) -> int:
+    """The read cap for a URL: its host's or a parent domain's entry, else MAX_FETCH_BYTES."""
+    host = url_host(url)
+    for domain, cap in HOST_FETCH_BYTES.items():
+        if host == domain or host.endswith("." + domain):
+            return cap
+    return MAX_FETCH_BYTES
+
+
+def read_capped(response: Any, cap: int | None = None) -> tuple[bytes, bool]:
+    """Read a streamed response up to cap bytes (MAX_FETCH_BYTES when None). Returns (body, truncated)."""
+    cap = MAX_FETCH_BYTES if cap is None else cap
     chunks: list[bytes] = []
     total = 0
     for chunk in response.iter_content(chunk_size=65536):
         chunks.append(chunk)
         total += len(chunk)
-        if total > MAX_FETCH_BYTES:
+        if total > cap:
             return b"".join(chunks), True
     return b"".join(chunks), False
 
@@ -273,7 +287,7 @@ def fetch_page(url: str, accept: str) -> PageBody:
             if reason:
                 return PageBody(status=status, content_type=content_type,
                                 payload=b"", truncated=False, reason=reason)
-            payload, truncated = read_capped(response)
+            payload, truncated = read_capped(response, fetch_cap(url))
             return PageBody(status=status, content_type=content_type,
                             payload=payload, truncated=truncated, reason="")
     except Exception as exc:
@@ -302,12 +316,12 @@ def extract_article(url: str) -> tuple[str, str, str]:
     # rejected for not being HTML.
     if is_pdf:
         if truncated:
-            return "", "", f"PDF larger than the {MAX_FETCH_BYTES} byte cap"
+            return "", "", f"PDF larger than the {fetch_cap(url)} byte cap"
         text, reason = extract_pdf(payload)
         return "", persistable(text)[:MAX_TEXT_CHARS], reason
 
     if truncated:
-        log.warning("body of %s truncated at %d bytes", url, MAX_FETCH_BYTES)
+        log.warning("body of %s truncated at %d bytes", url, fetch_cap(url))
     body = payload.decode(body_encoding(payload, content_type), errors="replace")
     if "markdown" in content_type:
         text = clean_text(body)
@@ -692,6 +706,22 @@ def backfill_post_links(record: BookmarkRecord) -> tuple[BookmarkRecord, int]:
     if not added:
         return record, 0
     return derive_status({**record, "links": links}), added  # type: ignore[return-value]
+
+
+def select_for_resolve(stored: Iterable[BookmarkRecord], resolve_all: bool,
+                       ids: Sequence[str], limit: int | None) -> tuple[list[BookmarkRecord], list[str]]:
+    """The records a resolve run takes, and the requested ids absent from the store."""
+    # With ids, exactly those records whatever their status; without, pending
+    # records (every record under resolve_all). limit caps either selection.
+    if ids:
+        wanted = set(ids)
+        chosen = [record for record in stored if record["id"] in wanted]
+        absent = sorted(wanted - {record["id"] for record in chosen})
+    else:
+        chosen = [record for record in stored
+                  if resolve_all or record.get("resolve_status") in (None, "", "pending")]
+        absent = []
+    return (chosen[:limit] if limit else chosen), absent
 
 
 def resolve_records(

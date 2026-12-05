@@ -31,10 +31,11 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypedDict
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from x_bookmarks.porter import stem
 from x_bookmarks.records import BookmarkRecord, LinkRecord, classify_link, url_host
@@ -186,8 +187,12 @@ def parse_feed(payload: bytes, base_url: str = "") -> list[FeedItem]:
     return items
 
 
-def parse_index(payload: bytes, base_url: str, prefix: str) -> list[FeedItem]:
+def parse_index(payload: bytes, base_url: str, prefix: str,
+                exclude: Sequence[str] = ()) -> list[FeedItem]:
     """Links on a listing page whose path starts with prefix, deduplicated.
+
+    A link whose path starts with any of exclude is skipped (navigation pages
+    that share the articles' prefix).
 
     No dates or summaries: an index page rarely carries them reliably, and
     the resolve stage fetches the article itself. The record's created_at is
@@ -201,6 +206,8 @@ def parse_index(payload: bytes, base_url: str, prefix: str) -> list[FeedItem]:
         url = urljoin(base_url, href)
         path = url.split("//", 1)[-1].split("/", 1)[-1] if "//" in url else url
         if not ("/" + path).startswith(prefix) or ("/" + path).rstrip("/") == prefix.rstrip("/"):
+            continue
+        if any(("/" + path).startswith(skip) for skip in exclude):
             continue
         if url in seen:
             continue
@@ -471,7 +478,26 @@ def fetch_rss(source: dict[str, Any]) -> list[FeedItem]:
 
 
 def fetch_index(source: dict[str, Any]) -> list[FeedItem]:
-    return parse_index(http_get(source["url"]), source["url"], source["prefix"])
+    return parse_index(http_get(source["url"]), source["url"], source["prefix"],
+                       source.get("exclude") or ())
+
+
+def drop_stored_aliases(items: list[FeedItem], source: dict[str, Any],
+                        known_ids: set[str]) -> list[FeedItem]:
+    """Items not already stored under one of the source's older path prefixes."""
+    # A site that moves its articles from /engineering/<slug> to /research/<slug>
+    # would otherwise have every stored article stored again under a new id;
+    # the store is append-only, so the duplicate could never be removed.
+    prefix = source["prefix"]
+    aliases = source.get("aliases") or []
+    kept: list[FeedItem] = []
+    for item in items:
+        parts = urlsplit(item["url"])
+        older = [urlunsplit(parts._replace(path=alias + parts.path[len(prefix):]))
+                 for alias in aliases if parts.path.startswith(prefix)]
+        if not any(stable_id(url) in known_ids for url in older):
+            kept.append(item)
+    return kept
 
 
 # arXiv fallback. The search API (export.arxiv.org/api/query) answers HTTP 429
@@ -640,13 +666,21 @@ def fetch_sources(root: Path, sources: list[dict[str, Any]], known_ids: set[str]
     for source in sources:
         name, kind, tier = source["name"], source["kind"], int(source.get("tier", 0))
         records: list[BookmarkRecord] = []
+        empty = False
         try:
-            if kind == "rss":
-                records = [item_to_record(i, name, tier, retrieved_at) for i in fetch_rss(source)]
-            elif kind == "index":
-                records = [item_to_record(i, name, tier, retrieved_at) for i in fetch_index(source)]
-            elif kind == "arxiv":
-                records = [item_to_record(i, name, tier, retrieved_at) for i in fetch_arxiv(source)]
+            if kind in ("rss", "index", "arxiv"):
+                fetcher = {"rss": fetch_rss, "index": fetch_index, "arxiv": fetch_arxiv}[kind]
+                items = fetcher(source)
+                # Zero items before any filtering is a source that has moved or
+                # broken, not a quiet week; it would otherwise log as "0 items".
+                empty = not items
+                if kind == "index" and items:
+                    parsed = len(items)
+                    items = drop_stored_aliases(items, source, known_ids)
+                    if parsed > len(items):
+                        log.info("%s: %d items already stored under an older address",
+                                 name, parsed - len(items))
+                records = [item_to_record(i, name, tier, retrieved_at) for i in items]
             elif kind == "page":
                 records = [item_to_record(i, name, tier, retrieved_at, record_id=rid, link_text=text)
                            for i, rid, text in fetch_page(source, known_ids)]
@@ -674,6 +708,9 @@ def fetch_sources(root: Path, sources: list[dict[str, Any]], known_ids: set[str]
                              key=lambda r: order[r["links"][0]["expanded_url"]])
         new = sum(1 for r in records if r["id"] not in known_ids)
         counts[name] = {"items": len(records), "new": new}
+        if empty:
+            log.warning("%s returned nothing to parse; its page or feed may have moved", name)
+            counts[name]["empty"] = 1
         if records and on_records is not None:
             on_records(records)
         log.info("%s: %d items, %d new", name, len(records), new)
