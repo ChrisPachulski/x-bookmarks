@@ -4,6 +4,7 @@ is exercised with fetchers monkeypatched so nothing touches the network.
 
 import contextlib
 import json
+import logging
 import types
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
@@ -450,3 +451,77 @@ def test_arxiv_does_not_harvest_when_the_api_answers(monkeypatch: pytest.MonkeyP
     items = feeds.fetch_arxiv({"name": "a", "query": CODING_QUERY})
     assert [i["url"] for i in items] == ["https://arxiv.org/pdf/2604.25850v1"]
 
+
+
+###############################################################################
+# Index sources: exclusions, moved-prefix aliases, empty parses
+###############################################################################
+
+MOVED_INDEX = b"""<html><body>
+<a href="/research/team/alignment">Alignment team</a>
+<a href="/research/building-effective-agents">Building effective agents</a>
+<a href="/research/writing-tools-for-agents">Writing tools</a>
+</body></html>"""
+MOVED_SOURCE = {"name": "eng", "kind": "index", "url": "https://www.anthropic.com/engineering",
+                "prefix": "/research/", "exclude": ["/research/team/"], "aliases": ["/engineering/"]}
+
+
+def index_item(url: str) -> feeds.FeedItem:
+    return feeds.FeedItem(url=url, title="", summary="", published="", author="", extra={})
+
+
+def test_index_exclude_drops_links_under_an_excluded_prefix() -> None:
+    items = feeds.parse_index(MOVED_INDEX, MOVED_SOURCE["url"], "/research/", ["/research/team/"])
+    assert [i["url"] for i in items] == ["https://www.anthropic.com/research/building-effective-agents",
+                                         "https://www.anthropic.com/research/writing-tools-for-agents"]
+
+
+def test_index_item_stored_under_an_alias_is_dropped() -> None:
+    known = {feeds.stable_id("https://www.anthropic.com/engineering/building-effective-agents")}
+    item = index_item("https://www.anthropic.com/research/building-effective-agents")
+    assert feeds.drop_stored_aliases([item], MOVED_SOURCE, known) == []
+
+
+def test_index_item_with_no_stored_alias_is_kept() -> None:
+    known = {feeds.stable_id("https://www.anthropic.com/engineering/building-effective-agents")}
+    item = index_item("https://www.anthropic.com/research/writing-tools-for-agents")
+    assert feeds.drop_stored_aliases([item], MOVED_SOURCE, known) == [item]
+
+
+def test_driver_does_not_store_again_an_index_item_stored_under_an_alias(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def moved_page(url: str, headers: dict[str, str] | None = None) -> bytes:
+        return MOVED_INDEX
+
+    monkeypatch.setattr(feeds, "http_get", moved_page)
+    known = {feeds.stable_id("https://www.anthropic.com/engineering/building-effective-agents")}
+    saved: list = []
+    counts = feeds.fetch_sources(tmp_path, [MOVED_SOURCE], known, on_records=saved.extend)
+    assert [r["links"][0]["expanded_url"] for r in saved] == [
+        "https://www.anthropic.com/research/writing-tools-for-agents"]
+    assert counts["eng"] == {"items": 1, "new": 1}
+
+
+def test_source_that_parses_to_nothing_warns_and_is_flagged_empty(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    def nothing(source: dict) -> list[feeds.FeedItem]:
+        return []
+
+    monkeypatch.setattr(feeds, "fetch_index", nothing)
+    with caplog.at_level(logging.WARNING, logger="x_bookmarks.feeds"):
+        counts = feeds.fetch_sources(tmp_path, [MOVED_SOURCE], set())
+    assert counts["eng"] == {"items": 0, "new": 0, "empty": 1}
+    assert "eng returned nothing to parse" in caplog.text
+
+
+def test_source_with_only_items_older_than_the_window_does_not_warn(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    def old_items(source: dict) -> list[feeds.FeedItem]:
+        return [feeds.FeedItem(url="https://e/old", title="", summary="",
+                               published="2001-01-01T00:00:00Z", author="", extra={})]
+
+    monkeypatch.setattr(feeds, "fetch_rss", old_items)
+    with caplog.at_level(logging.WARNING, logger="x_bookmarks.feeds"):
+        counts = feeds.fetch_sources(tmp_path, [{"name": "old", "kind": "rss", "url": "u"}], set())
+    assert counts["old"] == {"items": 0, "new": 0}
+    assert "nothing to parse" not in caplog.text
