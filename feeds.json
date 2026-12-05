@@ -10,7 +10,9 @@
       "kind": "index",
       "tier": 1,
       "url": "https://www.anthropic.com/engineering",
-      "prefix": "/engineering/"
+      "prefix": "/research/",
+      "exclude": ["/research/team/"],
+      "aliases": ["/engineering/"]
     },
     {
       "name": "claude-dev-blog",
@@ -62,7 +64,8 @@
       "kind": "arxiv",
       "tier": 2,
       "query": "all:\"agent harness\" OR all:\"harness engineering\"",
-      "max_results": 25
+      "max_results": 200,
+      "max_items": 200
     },
     {
       "name": "arxiv-context-engineering",
@@ -76,14 +79,16 @@
       "kind": "arxiv",
       "tier": 2,
       "query": "all:\"coding agent\" OR all:\"coding agents\" OR all:\"agentic coding\"",
-      "max_results": 25
+      "max_results": 200,
+      "max_items": 200
     },
     {
       "name": "arxiv-llm-judge-evals",
       "kind": "arxiv",
       "tier": 2,
       "query": "all:\"LLM-as-a-judge\" OR all:\"agent evaluation\" OR all:\"agent benchmark\"",
-      "max_results": 25
+      "max_results": 200,
+      "max_items": 200
     },
     {
       "name": "codex-releases",
