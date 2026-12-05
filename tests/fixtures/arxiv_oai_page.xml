@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/" 
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-05T06:40:33Z</responseDate>
+                <request verb="ListRecords" metadataPrefix="arXivRaw" from="2026-12-03" set="cs">http://oaipmh.arxiv.org/oai</request>
+
+
+    <ListRecords>
+                    <record>
+                <header>
+        <identifier>oai:arXiv.org:2003.03731</identifier>
+        <datestamp>2026-12-03</datestamp>
+            <setSpec>math:math:OC</setSpec>
+            <setSpec>cs:cs:LG</setSpec>
+            <setSpec>math:math:AG</setSpec>
+    </header>
+
+            <metadata>
+                        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://arxiv.org/OAI/arXivRaw/ https://oaipmh.arxiv.org/OAI/arXivRaw.xsd">
+        <id>2003.03731</id>
+        <submitter>Alllen Wang</submitter>
+            <version version="v1">
+                <date>Sun, 08 Mar 2020 06:20:10 GMT</date>
+                <size>49kb</size>
+            </version>
+            <version version="v2">
+                <date>Tue, 21 Jul 2020 05:21:34 GMT</date>
+                <size>47kb</size>
+            </version>
+            <version version="v3">
+                <date>Tue, 08 Sep 2020 05:17:24 GMT</date>
+                <size>50kb</size>
+            </version>
+            <version version="v4">
+                <date>Sat, 24 Oct 2020 11:18:26 GMT</date>
+                <size>51kb</size>
+            </version>
+            <version version="v5">
+                <date>Wed, 02 Dec 2026 12:12:16 GMT</date>
+                <size>23kb</size>
+            </version>
+        <title>A Positivstellensatz for Conditional SAGE Signomials</title>
+        <authors>Allen H. Wang, Priyank Jaini, Yaoliang Yu, Pascal Poupart</authors>
+        <categories>math.OC cs.LG math.AG</categories>
+            <comments>20 pages. v5: corrects errors in several proofs and the toy example, and fixes typos. The main result and proof strategy are unchanged</comments>
+            <msc-class>90C23, 90C26, 14P10</msc-class>
+            <license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>
+            <abstract>The Conditional SAGE certificates were introduced as sufficient conditions for constrained signomial nonnegativity over a convex set.</abstract>
+    </arXivRaw>
+
+            </metadata>
+        </record>
+<record>
+                <header>
+        <identifier>oai:arXiv.org:2612.03311</identifier>
+        <datestamp>2026-12-04</datestamp>
+            <setSpec>cs:cs:SE</setSpec>
+            <setSpec>cs:cs:AI</setSpec>
+    </header>
+
+            <metadata>
+                        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://arxiv.org/OAI/arXivRaw/ https://oaipmh.arxiv.org/OAI/arXivRaw.xsd">
+        <id>2612.03311</id>
+        <submitter>Ann Lee</submitter>
+            <version version="v1">
+                <date>Thu, 03 Dec 2026 17:55:15 GMT</date>
+                <size>812kb</size>
+            </version>
+            <version version="v2">
+                <date>Fri, 04 Dec 2026 09:02:41 GMT</date>
+                <size>815kb</size>
+            </version>
+        <title>Harnesses for
+  Coding   Agents</title>
+        <authors>Ann Lee, Bo Chen and
+  Cy Diaz</authors>
+        <categories>cs.SE cs.AI</categories>
+            <comments>14 pages, 3 figures</comments>
+            <license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>
+            <abstract>We compare harness designs for coding agents and grade them with an
+  LLM-as-a-judge &amp; human review; scores use $p &lt; 0.05$.</abstract>
+    </arXivRaw>
+
+            </metadata>
+        </record>
+<record>
+                <header status="deleted">
+        <identifier>oai:arXiv.org:2611.00042</identifier>
+        <datestamp>2026-12-03</datestamp>
+            <setSpec>cs:cs:CL</setSpec>
+    </header>
+        </record>
+<resumptionToken expirationDate='2026-12-06T00:00:00Z'>verb%3DListRecords%26metadataPrefix%3DarXivRaw%26from%3D2026-12-03%26set%3Dcs%26skip%3D1300</resumptionToken>
+</ListRecords>
+</OAI-PMH>
