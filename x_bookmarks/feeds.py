@@ -14,11 +14,14 @@ Source kinds (feeds.json):
   page        one page stored again whenever its extracted text changes;
               for changelogs that are a single living document
   arxiv       an arXiv API query, newest first; the link is the PDF so the
-              resolve stage captures the full paper
+              resolve stage captures the full paper. When the API fails, the
+              query is matched locally over an OAI-PMH harvest of recent
+              submissions instead (fetch_arxiv_fallback)
   last30days  a topic run through the last30days engine; every item the
               engine returns lands as its own record
 """
 
+import functools
 import hashlib
 import html
 import json
@@ -26,19 +29,25 @@ import logging
 import re
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 from urllib.parse import quote, urljoin
 
+from x_bookmarks.porter import stem
 from x_bookmarks.records import BookmarkRecord, LinkRecord, classify_link, url_host
-from x_bookmarks.resolve import USER_AGENT, read_capped
+from x_bookmarks.resolve import MAX_FETCH_BYTES, USER_AGENT, read_capped
 
 log = logging.getLogger(__name__)
 
 DEFAULT_SOURCES = Path("feeds.json")
 ARXIV_API = "http://export.arxiv.org/api/query"
+ARXIV_OAI = "https://oaipmh.arxiv.org/oai"
+ARXIV_DELAY = 3.0                                # seconds before every arXiv request (arXiv terms)
+ARXIV_FALLBACK_DAYS = 10                         # submission window the OAI fallback harvests
+ARXIV_OAI_MAX_PAGES = 80                         # 1,300 records a page
 FETCH_TIMEOUT = 30
 # Archive-style feeds return their whole history (openai.com/news serves
 # 1,100+ items). The frontier is the recent part; older items are still
@@ -110,7 +119,8 @@ def strip_tags(fragment: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
-def http_get(url: str, headers: dict[str, str] | None = None) -> bytes:
+def http_get(url: str, headers: dict[str, str] | None = None,
+             fail_on_truncation: bool = False) -> bytes:
     """GET with the project's browser-ish UA and the resolve stage's size cap."""
     import requests
 
@@ -119,7 +129,10 @@ def http_get(url: str, headers: dict[str, str] | None = None) -> bytes:
         timeout=FETCH_TIMEOUT, stream=True,
     ) as response:
         response.raise_for_status()
-        payload, _truncated = read_capped(response)
+        payload, truncated = read_capped(response)
+    # A paged XML harvest cut at the cap would read as a complete short page.
+    if truncated and fail_on_truncation:
+        raise ValueError(f"{url} is larger than the {MAX_FETCH_BYTES} byte read cap")
     return payload
 
 
@@ -210,6 +223,130 @@ def parse_arxiv(payload: bytes) -> list[FeedItem]:
             extra={"abs_url": abs_url, "arxiv_id": arxiv_id},
         ))
     return items
+
+
+_OAI = "{http://www.openarchives.org/OAI/2.0/}"
+_ARXIV_RAW = "{http://arxiv.org/OAI/arXivRaw/}"
+_ARXIV_QUERY_TOKEN = re.compile(r'\(|\)|[A-Za-z]+:"[^"]*"|[^\s()]+')
+_ARXIV_OPERATORS = ("AND", "OR", "ANDNOT")
+# Lucene's English stop set, which arXiv's all: field drops; a stop word keeps
+# its position as "_" so a phrase still needs a word in that slot.
+ARXIV_STOP_WORDS = frozenset((
+    "a an and are as at be but by for if in into is it no not of on or such that the their then "
+    "there these they this to was will with").split())
+
+
+@functools.lru_cache(maxsize=1 << 17)
+def _match_word(word: str) -> str:
+    return "_" if word in ARXIV_STOP_WORDS else stem(word)
+
+
+def _words(text: str) -> list[str]:
+    """Match tokens: lowercase alphanumeric words, stop words as "_", the rest Porter-stemmed."""
+    return [_match_word(w) for w in re.findall(r"[a-z0-9]+", text.lower())]
+
+
+def _arxiv_phrase(token: str, query: str) -> str:
+    """The space-joined match tokens of an all: term; ValueError for any other term."""
+    field, colon, value = token.partition(":")
+    if not colon or field != "all":
+        raise ValueError(f"arXiv query {query!r}: {token!r} is not an all: term, "
+                         f"the only field matched locally")
+    if value.startswith('"'):
+        if len(value) < 2 or not value.endswith('"'):
+            raise ValueError(f"arXiv query {query!r}: unterminated phrase {token!r}")
+        value = value[1:-1]
+    words = _words(value)
+    if not words:
+        raise ValueError(f"arXiv query {query!r}: empty term {token!r}")
+    return " ".join(words)
+
+
+def _arxiv_unary(tokens: list[str], pos: int, haystack: str, query: str) -> tuple[bool, int]:
+    if pos >= len(tokens):
+        raise ValueError(f"arXiv query {query!r}: ends where a term is expected")
+    token = tokens[pos]
+    if token == "(":
+        value, pos = _arxiv_or(tokens, pos + 1, haystack, query)
+        if pos >= len(tokens) or tokens[pos] != ")":
+            raise ValueError(f"arXiv query {query!r}: unbalanced parentheses")
+        return value, pos + 1
+    if token == ")" or token in _ARXIV_OPERATORS:
+        raise ValueError(f"arXiv query {query!r}: {token!r} where a term is expected")
+    return f" {_arxiv_phrase(token, query)} " in haystack, pos + 1
+
+
+def _arxiv_and(tokens: list[str], pos: int, haystack: str, query: str) -> tuple[bool, int]:
+    value, pos = _arxiv_unary(tokens, pos, haystack, query)
+    while pos < len(tokens) and tokens[pos] in ("AND", "ANDNOT"):
+        operator = tokens[pos]
+        right, pos = _arxiv_unary(tokens, pos + 1, haystack, query)
+        value = (value and right) if operator == "AND" else (value and not right)
+    return value, pos
+
+
+def _arxiv_or(tokens: list[str], pos: int, haystack: str, query: str) -> tuple[bool, int]:
+    value, pos = _arxiv_and(tokens, pos, haystack, query)
+    while pos < len(tokens) and tokens[pos] == "OR":
+        right, pos = _arxiv_and(tokens, pos + 1, haystack, query)
+        value = value or right
+    return value, pos
+
+
+def arxiv_query_matches(query: str, text: str) -> bool:
+    """Whether text satisfies an arXiv API query built from all: terms; ValueError otherwise."""
+    # A term matches when its token sequence appears contiguously in the text's,
+    # both tokenized by _words (stemmed, stop words as placeholders). Every
+    # term is evaluated, so a bad term raises even when the outcome is already
+    # decided; matching "" therefore validates the whole query.
+    tokens = _ARXIV_QUERY_TOKEN.findall(query)
+    if not tokens:
+        raise ValueError(f"arXiv query {query!r}: empty")
+    haystack = " " + " ".join(_words(text)) + " "
+    value, pos = _arxiv_or(tokens, 0, haystack, query)
+    if pos != len(tokens):
+        raise ValueError(f"arXiv query {query!r}: unexpected {tokens[pos]!r}")
+    return value
+
+
+def parse_arxiv_oai(payload: bytes) -> tuple[list[tuple[FeedItem, str]], str]:
+    """(item, match text) per live record of an OAI-PMH arXivRaw page, and its resumption token."""
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError as exc:
+        # Raised, not logged: an unreadable page in the middle of a harvest
+        # would otherwise end it early and read as a complete, shorter one.
+        raise ValueError(f"arXiv OAI-PMH page is not XML: {exc}") from exc
+    error = root.find(f"{_OAI}error")
+    if error is not None and error.get("code") != "noRecordsMatch":
+        raise ValueError(f"arXiv OAI-PMH error {error.get('code')}: {_text(error)}")
+    entries: list[tuple[FeedItem, str]] = []
+    for record in root.iter(f"{_OAI}record"):
+        header = record.find(f"{_OAI}header")
+        if header is not None and header.get("status") == "deleted":
+            continue
+        raw = record.find(f"{_OAI}metadata/{_ARXIV_RAW}arXivRaw")
+        if raw is None:
+            continue
+        base_id = _text(raw.find(f"{_ARXIV_RAW}id"))
+        versions = raw.findall(f"{_ARXIV_RAW}version")
+        if not base_id or not versions:
+            continue
+        arxiv_id = f"{base_id}{versions[-1].get('version') or f'v{len(versions)}'}"
+        title = " ".join(_text(raw.find(f"{_ARXIV_RAW}title")).split())
+        authors = " ".join(_text(raw.find(f"{_ARXIV_RAW}authors")).split())
+        abstract = _text(raw.find(f"{_ARXIV_RAW}abstract"))
+        item = FeedItem(
+            url=f"https://arxiv.org/pdf/{arxiv_id}", title=title, summary=strip_tags(abstract),
+            published=normalize_date(_text(versions[0].find(f"{_ARXIV_RAW}date"))),
+            author=re.split(r",|\s+and\s+", authors)[0].strip(),
+            extra={"abs_url": f"https://arxiv.org/abs/{arxiv_id}", "arxiv_id": arxiv_id,
+                   "retrieved_via": "oai-pmh"},
+        )
+        match_text = "\n".join([title, abstract, authors, _text(raw.find(f"{_ARXIV_RAW}comments")),
+                                _text(raw.find(f"{_ARXIV_RAW}categories"))])
+        entries.append((item, match_text))
+    return entries, _text(root.find(f"{_OAI}ListRecords/{_OAI}resumptionToken"))
 
 
 def parse_last30days(payload: dict[str, Any], max_items: int) -> list[FeedItem]:
@@ -337,11 +474,76 @@ def fetch_index(source: dict[str, Any]) -> list[FeedItem]:
     return parse_index(http_get(source["url"]), source["url"], source["prefix"])
 
 
+# arXiv fallback. The search API (export.arxiv.org/api/query) answers HTTP 429
+# "Rate exceeded." or times out for hours at a time whatever our rate; arXiv
+# staff call it a capacity limit. The website search is disallowed by
+# robots.txt, so it is never used. OAI-PMH is arXiv's documented bulk route:
+# harvest recent records once per run and match each source's query locally.
+# The local matcher approximates the API's all: field (Lucene English
+# analysis: stop words dropped, Porter stems) and is not guaranteed to select
+# exactly what the API would.
+
+
+def _submitted_since(published: str, from_date: str) -> bool:
+    return bool(re.match(r"\d{4}-\d{2}-\d{2}", published)) and published[:10] >= from_date
+
+
+@functools.lru_cache(maxsize=4)
+def harvest_arxiv_oai(from_date: str, oai_set: str = "") -> tuple[tuple[FeedItem, str], ...]:
+    """Papers first submitted on or after from_date (YYYY-MM-DD), with match text, by OAI-PMH."""
+    url = f"{ARXIV_OAI}?verb=ListRecords&metadataPrefix=arXivRaw&from={from_date}"
+    if oai_set:
+        url += f"&set={quote(oai_set)}"
+    # The OAI datestamp is last-modified: pages also carry old papers that were
+    # only revised. Keyed by bare id so a paper listed twice is kept once.
+    kept: dict[str, tuple[FeedItem, str]] = {}
+    pages = seen = 0
+    while url:
+        if pages >= ARXIV_OAI_MAX_PAGES:
+            log.warning("arXiv OAI-PMH harvest from %s stopped at %d pages; later records are missing",
+                        from_date, ARXIV_OAI_MAX_PAGES)
+            break
+        time.sleep(ARXIV_DELAY)
+        entries, token = parse_arxiv_oai(http_get(url, fail_on_truncation=True))
+        pages += 1
+        seen += len(entries)
+        for item, text in entries:
+            if _submitted_since(item["published"], from_date):
+                kept[re.sub(r"v\d+$", "", item["extra"]["arxiv_id"])] = (item, text)
+        url = f"{ARXIV_OAI}?verb=ListRecords&resumptionToken={token}" if token else ""
+    log.info("arXiv OAI-PMH from %s: %d pages, %d records seen, %d kept",
+             from_date, pages, seen, len(kept))
+    return tuple(kept.values())
+
+
+def fetch_arxiv_fallback(source: dict[str, Any], now: datetime | None = None) -> list[FeedItem]:
+    """The source's query matched over recent OAI-PMH records, newest first, capped."""
+    query = source["query"]
+    arxiv_query_matches(query, "")
+    now = now or datetime.now(timezone.utc)
+    days = int(source.get("fallback_days", ARXIV_FALLBACK_DAYS))
+    from_date = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+    harvest = harvest_arxiv_oai(from_date, str(source.get("oai_set", "")))
+    matched = [item for item, text in harvest if arxiv_query_matches(query, text)]
+    matched.sort(key=lambda i: i["published"], reverse=True)
+    log.info("%s: %d of %d harvested papers match", source.get("name", query), len(matched), len(harvest))
+    return matched[:int(source.get("max_results", 25))]
+
+
 def fetch_arxiv(source: dict[str, Any]) -> list[FeedItem]:
+    import requests
+
     url = (f"{ARXIV_API}?search_query={quote(source['query'])}"
            f"&sortBy=submittedDate&sortOrder=descending"
            f"&max_results={int(source.get('max_results', 25))}")
-    return parse_arxiv(http_get(url))
+    time.sleep(ARXIV_DELAY)
+    try:
+        payload = http_get(url)
+    except requests.RequestException as exc:
+        log.warning("arXiv API failed for %s, falling back to OAI-PMH: %s",
+                    source.get("name", source["query"]), exc)
+        return fetch_arxiv_fallback(source)
+    return parse_arxiv(payload)
 
 
 def fetch_page(source: dict[str, Any], known_ids: set[str]) -> list[tuple[FeedItem, str, str]]:

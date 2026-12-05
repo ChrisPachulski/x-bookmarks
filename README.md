@@ -70,7 +70,7 @@ record.
 | `rss` | an RSS or Atom URL (GitHub release feeds are Atom) | `anthropics/claude-code/releases.atom` |
 | `index` | a listing page whose links under `prefix` are the items, for sites with no feed | `anthropic.com/engineering` |
 | `page` | one living page, stored again whenever its text changes | the Claude API release notes |
-| `arxiv` | an arXiv API query, newest first; the link is the PDF so the full paper is captured | `all:"agent harness"` |
+| `arxiv` | an arXiv API query, newest first; the link is the PDF so the full paper is captured. When the API fails, the same query is matched locally over an OAI-PMH harvest of the last 10 days (`all:` terms only) | `all:"agent harness"` |
 | `last30days` | a topic run through the last30days engine; every item it returns is a record | `AI agent harness engineering` |
 
 ```bash

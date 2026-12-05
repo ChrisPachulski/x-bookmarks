@@ -2,12 +2,18 @@
 is exercised with fetchers monkeypatched so nothing touches the network.
 """
 
+import contextlib
 import json
+import types
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
+import requests
 
-from x_bookmarks import feeds, store
+from x_bookmarks import feeds, porter, store
 
 RSS = b"""<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
 <channel><title>Blog</title>
@@ -212,3 +218,235 @@ def test_load_sources_folds_defaults_into_each_source(tmp_path):
         {"name": "a", "kind": "rss", "url": "u"}, {"name": "b", "kind": "rss", "url": "u", "since_days": 1}]}))
     loaded = feeds.load_sources(path)
     assert loaded[0]["since_days"] == 7 and loaded[1]["since_days"] == 1
+
+
+###############################################################################
+# arXiv OAI-PMH fallback
+###############################################################################
+
+OAI_PAGE = (Path(__file__).parent / "fixtures" / "arxiv_oai_page.xml").read_bytes()
+OAI_TOKEN = "verb%3DListRecords%26metadataPrefix%3DarXivRaw%26from%3D2026-12-03%26set%3Dcs%26skip%3D1300"
+OAI_LAST_PAGE = b"""<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><ListRecords>
+<record><header><identifier>oai:arXiv.org:2612.04000</identifier><datestamp>2026-12-04</datestamp></header>
+<metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/"><id>2612.04000</id>
+<version version="v1"><date>Fri, 04 Dec 2026 08:00:00 GMT</date></version>
+<title>A benchmark for agentic coding</title><authors>Dee Ray</authors><categories>cs.SE</categories>
+<abstract>Tasks.</abstract></arXivRaw></metadata></record>
+<record><header><identifier>oai:arXiv.org:2612.04001</identifier><datestamp>2026-12-04</datestamp></header>
+<metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/"><id>2612.04001</id>
+<version version="v1"><date>Fri, 04 Dec 2026 10:00:00 GMT</date></version>
+<title>Protein folding at scale</title><authors>Eve Fox</authors><categories>q-bio.BM</categories>
+<abstract>Folding.</abstract></arXivRaw></metadata></record>
+<resumptionToken completeListSize="5" cursor="1300"/>
+</ListRecords></OAI-PMH>"""
+CODING_QUERY = 'all:"coding agent" OR all:"coding agents" OR all:"agentic coding"'
+
+
+@pytest.fixture(autouse=True)
+def fresh_harvest_cache() -> Iterator[None]:
+    feeds.harvest_arxiv_oai.cache_clear()
+    yield
+    feeds.harvest_arxiv_oai.cache_clear()
+
+
+def oai_get(calls: list[str]) -> Callable[..., bytes]:
+    """A fake http_get serving the fixture page, then the last page for its token."""
+    def get(url: str, headers: dict[str, str] | None = None,
+            fail_on_truncation: bool = False) -> bytes:
+        calls.append(url)
+        return OAI_LAST_PAGE if "resumptionToken=" in url else OAI_PAGE
+    return get
+
+
+def test_arxiv_query_or_chain_matches_any_phrase() -> None:
+    query = 'all:"agent harness" OR all:"harness engineering"'
+    assert feeds.arxiv_query_matches(query, "Notes on Harness Engineering.")
+    assert not feeds.arxiv_query_matches(query, "an engineering harness")
+
+
+def test_arxiv_query_and_binds_a_parenthesised_or_group() -> None:
+    query = 'all:"context engineering" AND (all:agent OR all:LLM)'
+    assert feeds.arxiv_query_matches(query, "Context engineering for an LLM")
+    assert not feeds.arxiv_query_matches(query, "Context engineering for databases")
+    assert not feeds.arxiv_query_matches(query, "An LLM agent")
+
+
+def test_arxiv_query_hyphenated_phrase_matches_spaced_words() -> None:
+    query = 'all:"LLM-as-a-judge" OR all:"agent evaluation" OR all:"agent benchmark"'
+    assert feeds.arxiv_query_matches(query, "We use an LLM as a judge.")
+
+
+def test_arxiv_query_term_does_not_match_part_of_a_word() -> None:
+    assert not feeds.arxiv_query_matches("all:agent", "A reagent was added")
+
+
+def test_arxiv_query_phrase_matches_stemmed_variants() -> None:
+    assert feeds.arxiv_query_matches('all:"agent harness"', "Built on an agentic harness")
+
+
+def test_arxiv_query_phrase_matches_inflected_words() -> None:
+    assert feeds.arxiv_query_matches('all:"agent evaluation"', "two agents evaluated jointly")
+
+
+def test_arxiv_query_stop_word_matches_any_stop_word_in_its_place() -> None:
+    assert feeds.arxiv_query_matches('all:"LLM-as-a-judge"', "We use an LLM as the judge.")
+
+
+def test_arxiv_query_stop_word_still_needs_a_word_in_its_place() -> None:
+    assert not feeds.arxiv_query_matches('all:"LLM-as-a-judge"', "An LLM judge")
+
+
+@pytest.mark.parametrize("word, expected", [
+    ("caresses", "caress"), ("ponies", "poni"), ("ties", "ti"), ("cats", "cat"), ("feed", "feed"),
+    ("agreed", "agre"), ("plastered", "plaster"), ("bled", "bled"), ("motoring", "motor"), ("sing", "sing"),
+    ("conflated", "conflat"), ("troubled", "troubl"), ("sized", "size"), ("hopping", "hop"),
+    ("tanned", "tan"), ("falling", "fall"), ("hissing", "hiss"), ("fizzed", "fizz"), ("failing", "fail"),
+    ("filing", "file"), ("happy", "happi"), ("sky", "sky"), ("relational", "relat"),
+    ("conditional", "condit"), ("rational", "ration"), ("generalizations", "gener"),
+    ("oscillators", "oscil"), ("agentic", "agent"), ("agents", "agent"), ("evaluation", "evalu"),
+    ("evaluates", "evalu"), ("evaluated", "evalu"), ("coding", "code"), ("harnesses", "har"),
+    ("harness", "har"), ("benchmarks", "benchmark"), ("reagent", "reagent"),
+])
+def test_porter_stem_matches_known_pairs(word: str, expected: str) -> None:
+    assert porter.stem(word) == expected
+
+
+@pytest.mark.parametrize("step, word, expected", [
+    ("step2", "valenci", "valence"), ("step2", "conformabli", "conformable"), ("step2", "vileli", "vile"),
+    ("step2", "vietnamization", "vietnamize"), ("step2", "sensibiliti", "sensible"),
+    ("step3", "triplicate", "triplic"), ("step3", "formative", "form"), ("step3", "goodness", "good"),
+    ("step4", "revival", "reviv"), ("step4", "replacement", "replac"), ("step4", "adoption", "adopt"),
+    ("step4", "homologou", "homolog"), ("step4", "bowdlerize", "bowdler"),
+    ("step5a", "probate", "probat"), ("step5a", "rate", "rate"), ("step5a", "cease", "ceas"),
+    ("step5b", "controll", "control"), ("step5b", "roll", "roll"),
+])
+def test_porter_steps_match_the_papers_examples(step: str, word: str, expected: str) -> None:
+    assert getattr(porter, step)(word) == expected
+
+
+@pytest.mark.parametrize("words, m", [
+    ("tr ee tree y by", 0), ("trouble oats trees ivy", 1), ("troubles private oaten orrery", 2)])
+def test_porter_measure_matches_the_papers_examples(words: str, m: int) -> None:
+    assert [porter.measure(w) for w in words.split()] == [m] * len(words.split())
+
+
+def test_arxiv_query_with_another_field_prefix_raises() -> None:
+    with pytest.raises(ValueError, match="ti:agent"):
+        feeds.arxiv_query_matches('all:"coding agent" OR ti:agent', "")
+
+
+def test_oai_item_links_the_latest_version_and_dates_from_v1() -> None:
+    entries, _token = feeds.parse_arxiv_oai(OAI_PAGE)
+    item = entries[0][0]
+    assert item["url"] == "https://arxiv.org/pdf/2003.03731v5"
+    assert item["published"] == "2020-03-08T06:20:10Z"
+    assert item["extra"] == {"abs_url": "https://arxiv.org/abs/2003.03731v5",
+                             "arxiv_id": "2003.03731v5", "retrieved_via": "oai-pmh"}
+
+
+def test_oai_item_author_is_the_first_author() -> None:
+    entries, _token = feeds.parse_arxiv_oai(OAI_PAGE)
+    assert entries[0][0]["author"] == "Allen H. Wang"
+    assert entries[1][0]["author"] == "Ann Lee"
+    assert feeds.parse_arxiv_oai(OAI_LAST_PAGE)[0][0][0]["author"] == "Dee Ray"
+
+
+def test_oai_deleted_record_is_skipped() -> None:
+    entries, _token = feeds.parse_arxiv_oai(OAI_PAGE)
+    assert [e[0]["extra"]["arxiv_id"] for e in entries] == ["2003.03731v5", "2612.03311v2"]
+
+
+def test_oai_page_returns_its_resumption_token() -> None:
+    assert feeds.parse_arxiv_oai(OAI_PAGE)[1] == OAI_TOKEN
+    assert feeds.parse_arxiv_oai(OAI_LAST_PAGE)[1] == ""
+
+
+def test_oai_page_that_is_not_xml_raises() -> None:
+    with pytest.raises(ValueError, match="not XML"):
+        feeds.parse_arxiv_oai(b"Rate exceeded.")
+
+
+def test_oai_item_text_is_collapsed_like_the_api_route() -> None:
+    item, match_text = feeds.parse_arxiv_oai(OAI_PAGE)[0][1]
+    assert item["title"] == "Harnesses for Coding Agents"
+    assert item["summary"].startswith("We compare harness designs") and "judge & human" in item["summary"]
+    assert "Cy Diaz" in match_text and "cs.SE" in match_text and "14 pages" in match_text
+
+
+def test_harvest_follows_the_resumption_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(feeds, "http_get", oai_get(calls))
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    feeds.harvest_arxiv_oai("2026-11-25")
+    assert calls == [f"{feeds.ARXIV_OAI}?verb=ListRecords&metadataPrefix=arXivRaw&from=2026-11-25",
+                     f"{feeds.ARXIV_OAI}?verb=ListRecords&resumptionToken={OAI_TOKEN}"]
+
+
+def test_harvest_drops_papers_first_submitted_before_from_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(feeds, "http_get", oai_get([]))
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    kept = feeds.harvest_arxiv_oai("2026-11-25")
+    assert sorted(i["extra"]["arxiv_id"] for i, _text in kept) == ["2612.03311v2", "2612.04000v1", "2612.04001v1"]
+
+
+def test_harvest_keeps_one_entry_per_paper_listed_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(feeds, "http_get", lambda url, headers=None, fail_on_truncation=False:
+                        OAI_PAGE.replace(OAI_TOKEN.encode(), b"") if "resumptionToken=" in url else OAI_PAGE)
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    kept = feeds.harvest_arxiv_oai("2026-11-25")
+    assert [i["extra"]["arxiv_id"] for i, _text in kept] == ["2612.03311v2"]
+
+
+def test_oai_page_cut_at_the_read_cap_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = types.SimpleNamespace(raise_for_status=lambda: None)
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: contextlib.nullcontext(response))
+    monkeypatch.setattr(feeds, "read_capped", lambda r: (b"<OAI-PMH>", True))
+    with pytest.raises(ValueError, match="read cap"):
+        feeds.http_get(feeds.ARXIV_OAI, fail_on_truncation=True)
+
+
+def test_arxiv_falls_back_to_oai_when_the_api_answers_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    harvest = oai_get(calls)
+
+    def get(url: str, headers: dict[str, str] | None = None,
+            fail_on_truncation: bool = False) -> bytes:
+        if url.startswith(feeds.ARXIV_API):
+            raise requests.HTTPError("429 Client Error: Rate exceeded.")
+        return harvest(url)
+
+    monkeypatch.setattr(feeds, "http_get", get)
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    items = feeds.fetch_arxiv({"name": "a", "query": CODING_QUERY, "max_results": 25})
+    assert [i["extra"]["arxiv_id"] for i in items] == ["2612.04000v1", "2612.03311v2"]
+    assert all(i["extra"]["retrieved_via"] == "oai-pmh" for i in items)
+
+
+def test_arxiv_fallback_returns_only_max_results_newest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(feeds, "http_get", oai_get([]))
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    items = feeds.fetch_arxiv_fallback({"query": CODING_QUERY, "max_results": 1}, now=now)
+    assert [i["url"] for i in items] == ["https://arxiv.org/pdf/2612.04000v1"]
+
+
+def test_arxiv_fallback_refuses_an_unsupported_query_before_harvesting(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_harvest(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("harvested")
+
+    monkeypatch.setattr(feeds, "harvest_arxiv_oai", no_harvest)
+    with pytest.raises(ValueError, match="abs:agent"):
+        feeds.fetch_arxiv_fallback({"query": "abs:agent"})
+
+
+def test_arxiv_does_not_harvest_when_the_api_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_harvest(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("harvested")
+
+    monkeypatch.setattr(feeds, "http_get", lambda url, headers=None: ARXIV)
+    monkeypatch.setattr(feeds, "harvest_arxiv_oai", no_harvest)
+    monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    items = feeds.fetch_arxiv({"name": "a", "query": CODING_QUERY})
+    assert [i["url"] for i in items] == ["https://arxiv.org/pdf/2604.25850v1"]
+
