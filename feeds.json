@@ -110,6 +110,12 @@
       "url": "https://github.com/mvanhorn/last30days-skill/releases.atom"
     },
     {
+      "name": "pstack-commits",
+      "kind": "rss",
+      "tier": 3,
+      "url": "https://github.com/cursor/plugins/commits/main/pstack.atom"
+    },
+    {
       "name": "simon-willison",
       "kind": "rss",
       "tier": 4,
@@ -138,6 +144,12 @@
       "kind": "rss",
       "tier": 4,
       "url": "https://eugeneyan.com/rss/"
+    },
+    {
+      "name": "lauren-tan",
+      "kind": "rss",
+      "tier": 4,
+      "url": "https://www.no.lol/rss.xml"
     },
     {
       "name": "l30-agent-harness",
