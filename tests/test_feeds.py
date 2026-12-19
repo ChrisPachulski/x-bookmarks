@@ -3,6 +3,7 @@ is exercised with fetchers monkeypatched so nothing touches the network.
 """
 
 import contextlib
+import functools
 import json
 import logging
 import types
@@ -419,6 +420,9 @@ def test_arxiv_falls_back_to_oai_when_the_api_answers_429(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(feeds, "http_get", get)
     monkeypatch.setattr(feeds.time, "sleep", lambda s: None)
+    # The fixture's papers are from December 2026; on the real clock they leave the fallback window.
+    on_the_day = functools.partial(feeds.fetch_arxiv_fallback, now=datetime(2026, 12, 5, tzinfo=timezone.utc))
+    monkeypatch.setattr(feeds, "fetch_arxiv_fallback", on_the_day)
     items = feeds.fetch_arxiv({"name": "a", "query": CODING_QUERY, "max_results": 25})
     assert [i["extra"]["arxiv_id"] for i in items] == ["2612.04000v1", "2612.03311v2"]
     assert all(i["extra"]["retrieved_via"] == "oai-pmh" for i in items)
