@@ -44,9 +44,9 @@ def fake_lines(monkeypatch: pytest.MonkeyPatch, *lines: tuple[str, float]) -> No
 
 
 def test_speech_is_stored_as_the_video_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_tools(monkeypatch, whisper_cli=(0, " Hello there.\n", ""))
+    fake_tools(monkeypatch, whisper_cli=(0, " Welcome to the talk.\n", ""))
     read = media.with_text(VIDEO)
-    assert (read["text"], read["text_status"]) == ("Hello there.", "verified")
+    assert (read["text"], read["text_status"]) == ("Welcome to the talk.", "verified")
 
 
 def test_speech_names_the_program_that_read_it(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -64,6 +64,28 @@ def test_a_video_without_speech_is_blocked_with_a_reason(monkeypatch: pytest.Mon
     fake_tools(monkeypatch)
     read = media.with_text(VIDEO)
     assert (read["text_status"], read["text_reason"]) == ("blocked", "no speech found in the audio")
+
+
+@pytest.mark.parametrize("invented", ["Thank you.", "Bye.", "Thank you. Thank you.\nThank you."])
+def test_a_stock_phrase_is_not_stored_as_speech(monkeypatch: pytest.MonkeyPatch, invented: str) -> None:
+    fake_tools(monkeypatch, whisper_cli=(0, invented, ""))
+    read = media.with_text(VIDEO)
+    assert (read["text"], read["text_status"]) == ("", "blocked")
+
+
+def test_the_reason_quotes_the_stock_phrase(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_tools(monkeypatch, whisper_cli=(0, "Thank you.", ""))
+    assert "'Thank you.'" in media.with_text(VIDEO)["text_reason"]
+
+
+def test_a_short_sentence_is_kept_as_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_tools(monkeypatch, whisper_cli=(0, "He exists now, only in my memory.", ""))
+    assert media.with_text(VIDEO)["text_status"] == "verified"
+
+
+def test_speech_in_a_script_without_spaces_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_tools(monkeypatch, whisper_cli=(0, "这个真的很好用", ""))
+    assert media.with_text(VIDEO)["text_status"] == "verified"
 
 
 def test_a_video_without_an_audio_track_is_blocked(monkeypatch: pytest.MonkeyPatch) -> None:

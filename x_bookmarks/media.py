@@ -41,6 +41,9 @@ MIN_LINE_CONFIDENCE = 0.5  # Vision reports 0.3, 0.5 or 1.0 per line
 # 138 pictures, never once for a real "Al".
 MISREAD_AI = re.compile(r"\bAl\b")
 UNKNOWN_LENGTH_MS = 3_600_000
+# Music can pass the detector, and Whisper then writes a stock phrase such as
+# "Thank you." or "Bye.", sometimes over and over.
+MAX_STOCK_WORDS = 3
 NO_AUDIO = "does not contain any stream"  # ffmpeg, when no audio track is left to write
 
 
@@ -71,6 +74,11 @@ def run_tool(command: list[str], timeout: float) -> tuple[str, str]:
     return done.stdout.strip(), ""
 
 
+def is_stock_phrase(text: str) -> bool:
+    """True when a transcript is only a few distinct words, as Whisper writes for music."""
+    return len(set(re.findall(r"[^\W_]+(?:['’][^\W_]+)?", text.lower()))) <= MAX_STOCK_WORDS
+
+
 def read_speech(item: MediaRecord) -> MediaText:
     """The words spoken in a video, in the language they were spoken in."""
     seconds = (item.get("duration_ms") or UNKNOWN_LENGTH_MS) / 1000
@@ -95,6 +103,11 @@ def read_speech(item: MediaRecord) -> MediaText:
     if not text:
         return MediaText(text="", text_status="blocked", text_by=SPEECH_READER,
                          text_reason="no speech found in the audio")
+    # Chinese and Japanese put no spaces between words, so only ASCII text is judged.
+    if is_stock_phrase(text) and text.isascii():
+        return MediaText(text="", text_status="blocked", text_by=SPEECH_READER,
+                         text_reason=f"no clear speech; the reader wrote only {text[:80]!r}, "
+                                     "which it also writes for music")
     return MediaText(text=persistable(text), text_status="verified", text_reason="",
                      text_by=SPEECH_READER)
 
