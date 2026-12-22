@@ -161,6 +161,46 @@ def test_a_failed_download_is_unresolved(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 ###############################################################################
+# This machine offline
+###############################################################################
+
+NO_NETWORK = (187, "", "Failed to resolve hostname video.twimg.com: nodename nor servname provided")
+
+
+def test_an_offline_machine_leaves_the_entry_unmarked(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_tools(monkeypatch, ffmpeg=NO_NETWORK)
+    monkeypatch.setattr(media.time, "sleep", lambda seconds: None)
+    assert media.with_text(VIDEO) == VIDEO
+
+
+def test_a_short_outage_is_waited_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    results = {"ffmpeg": NO_NETWORK, "whisper_cli": (0, "Welcome to the talk.", "")}
+    ran = fake_tools(monkeypatch, **results)
+
+    def network_returns(seconds: float) -> None:
+        fake_tools(monkeypatch, whisper_cli=results["whisper_cli"])
+
+    monkeypatch.setattr(media.time, "sleep", network_returns)
+    assert media.with_text(VIDEO)["text"] == "Welcome to the talk."
+    assert len(ran) == 1
+
+
+def test_a_missing_file_is_not_taken_for_an_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran = fake_tools(monkeypatch, ffmpeg=(8, "", "Server returned 404 Not Found"))
+    media.with_text(VIDEO)
+    assert len(ran) == 1
+
+
+def test_an_offline_picture_download_leaves_the_entry_unmarked(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(url: str) -> bytes:
+        raise OSError("NameResolutionError: Failed to resolve 'pbs.twimg.com'")
+
+    monkeypatch.setattr(media, "download_picture", refuse)
+    monkeypatch.setattr(media.time, "sleep", lambda seconds: None)
+    assert media.with_text(PHOTO) == PHOTO
+
+
+###############################################################################
 # Which entries are read
 ###############################################################################
 

@@ -4,7 +4,7 @@
     python cli.py fetch                pull bookmarks, no content resolution
     python cli.py resolve              resolve links already in the store
     python cli.py resolve --id ID      resolve named records, whatever their status
-    python cli.py run                  fetch then resolve
+    python cli.py run                  fetch, resolve, export, then read media
     python cli.py status               what is on disk right now
     python cli.py feeds                retrieve frontier sources (feeds.json)
     python cli.py threads              walk same-author threads (last 7 days)
@@ -77,7 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
              "dates that re-fetches moved; add links found in stored thread and "
              "quoted posts")
 
-    run_parser = subparsers.add_parser("run", help="fetch then resolve")
+    run_parser = subparsers.add_parser(
+        "run", help="fetch, resolve, export, then read new videos and pictures")
     run_parser.add_argument("--max-pages", type=int, default=None)
     run_parser.add_argument("--all", action="store_true")
     run_parser.add_argument("--full", action="store_true",
@@ -437,6 +438,11 @@ def command_media(root: Path, ids: list[str], limit: int | None) -> int:
     persist_failures: list[str] = []
     for number, (record_id, item) in enumerate(chosen, start=1):
         done = media.with_text(item)
+        if done == item:
+            # Not a failure of the file, so nothing is marked and no retry is used up.
+            print(f"STOPPED: this machine is offline; {len(chosen) - number + 1} entries "
+                  "left unread. Run `media` again.", file=sys.stderr)
+            break
         try:
             # Read again: a long video outlasts other commands writing the store.
             record = store.read_record(root, record_id)
@@ -452,7 +458,7 @@ def command_media(root: Path, ids: list[str], limit: int | None) -> int:
                      done["text_reason"] or f"{len(done['text'])} characters")
     outcomes = ", ".join(f"{outcome} {count}" for outcome, count in sorted(by_outcome.items()))
     print(f"media: {sum(by_outcome.values())} read ({outcomes or 'none'}) -- run `export` next")
-    return 1 if persist_failures else 0
+    return 1 if persist_failures or sum(by_outcome.values()) < len(chosen) else 0
 
 
 def command_status(root: Path) -> None:
@@ -532,6 +538,10 @@ def dispatch(args: argparse.Namespace) -> int:
             resolve_code = command_resolve(root, args.all, None)
         counts = export.export_db(root)
         print(f"exported {counts['bookmarks']} bookmarks to {export.DEFAULT_DB}")
+        # After the export, so a long video never holds up the bookmarks. A machine
+        # without the programs says so, which does not make the run a failure.
+        command_media(root, [], None)
+        export.export_db(root)
         return resolve_code if result["complete"] else 1
 
     if args.command == "feeds":
