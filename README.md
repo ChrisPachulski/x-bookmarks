@@ -32,7 +32,7 @@ bookmark pages      links become text     portable SQLite copy
 
 Three stages, one command: `fetch` pulls bookmark pages from the API,
 `resolve` follows each link into stored text, `export` rewrites the portable
-`bookmarks.db`. `run` does all three.
+`bookmarks.db`. `run` does all three, then reads new videos and pictures.
 
 ## Features
 
@@ -101,7 +101,7 @@ non-zero only when every one did, so a weekly job still resolves the rest.
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python cli.py auth   # one-time consent -- setup details below
-.venv/bin/python cli.py run    # fetch, then resolve, then export
+.venv/bin/python cli.py run    # fetch, resolve, export, then read media
 ```
 
 <details>
@@ -179,7 +179,7 @@ links with stored content: 121
 ## Commands
 
 ```bash
-.venv/bin/python cli.py run          # fetch, then resolve content
+.venv/bin/python cli.py run          # fetch, resolve, export, then read media
 .venv/bin/python cli.py fetch        # bookmarks only, no content
 .venv/bin/python cli.py resolve      # resolve links already stored
 .venv/bin/python cli.py status       # what is on disk
@@ -210,8 +210,10 @@ cli.py --store /path/to/store   # somewhere other than ./store
 
 ### Reading videos and pictures
 
-`media` is separate from `run` because a long talk takes minutes. It reads
-only what was never read; a failed read is retried like a failed link. Pictures
+`run` ends with this step, after its export, because a long talk takes minutes;
+`media` does it alone. It reads only what was never read. A failed read is retried
+like a failed link, except when this machine is offline: then the step waits up to
+three minutes, and stops with nothing marked if the network stays down. Pictures
 use the text recognition built into macOS, installed with
 `requirements.txt`. Videos need two programs and two model files (1.6 GB):
 

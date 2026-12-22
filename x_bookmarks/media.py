@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +46,9 @@ UNKNOWN_LENGTH_MS = 3_600_000
 # "Thank you." or "Bye.", sometimes over and over.
 MAX_STOCK_WORDS = 3
 NO_AUDIO = "does not contain any stream"  # ffmpeg, when no audio track is left to write
+# How ffmpeg and requests report that this machine, not the file, is unreachable.
+OFFLINE = re.compile(r"failed to resolve|nodename nor servname|network is (?:unreachable|down)", re.I)
+OFFLINE_WAITS = (5, 30, 120)  # seconds before each new try while offline
 
 
 class MediaText(TypedDict):
@@ -202,15 +206,27 @@ def needs_reading(item: MediaRecord, now: datetime) -> bool:
         item.get("text_attempts") or 0, item.get("text_attempted_at") or "", now)
 
 
-def with_text(item: MediaRecord) -> dict[str, Any]:
-    """The media entry with its words, or the reason there are none. Never raises."""
+def read_words(item: MediaRecord) -> MediaText:
+    """The words in one entry, or the reason there are none. Never raises."""
     host = url_host(item["url"])
     try:
         if not item["url"].startswith("https://") or not f".{host}".endswith(f".{MEDIA_HOST}"):
             raise ValueError(f"{host or 'the address'} is not an X media host")
-        found = READERS[item["kind"]](item)
+        return READERS[item["kind"]](item)
     except Exception as exc:
-        found = MediaText(text="", text_status="unresolved", text_by="",
-                          text_reason=f"{type(exc).__name__}: {exc}")
+        return MediaText(text="", text_status="unresolved", text_by="",
+                         text_reason=f"{type(exc).__name__}: {exc}")
+
+
+def with_text(item: MediaRecord) -> dict[str, Any]:
+    """The entry with its words, or unchanged when this machine stayed offline."""
+    found = read_words(item)
+    for wait in OFFLINE_WAITS:
+        if not OFFLINE.search(found["text_reason"]):
+            break
+        time.sleep(wait)
+        found = read_words(item)
+    if OFFLINE.search(found["text_reason"]):
+        return dict(item)
     return {**item, **found, "text_attempts": (item.get("text_attempts") or 0) + 1,
             "text_attempted_at": utc_now()}
