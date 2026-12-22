@@ -39,6 +39,9 @@ Three stages, one command: `fetch` pulls bookmark pages from the API,
 - **Content, not pointers** -- articles become text, PDFs are extracted,
   YouTube links become raw transcripts, and X permalinks resolve through the
   API -- never by scraping, which returns reply text masquerading as the post.
+  Reddit answers a plain fetch with a bot check, so Reddit posts are read by id
+  from [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift), a public
+  archive; comments are not stored.
   Native X video is stored as its playable file URL, and a bookmarked post
   that belongs to a same-author thread carries the rest of that thread.
 - **Words inside media** -- `media` writes down the speech in stored X videos

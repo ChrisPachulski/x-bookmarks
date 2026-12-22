@@ -746,7 +746,7 @@ def test_bot_check_page_resolves_blocked_with_its_text_kept(monkeypatch: pytest.
     bot = "Prove your humanity\nWe\u2019re committed to safety and security. But not for bots. Complete the challenge below and let us know you\u2019re a real person."
     monkeypatch.setattr(resolve, "expand_url", lambda url: (url, ""))
     monkeypatch.setattr(resolve, "extract_article", lambda url: ("", bot, ""))
-    link = resolve.resolve_link(make_link("https://www.reddit.com/r/x/comments/1/a/"))
+    link = resolve.resolve_link(make_link("https://forum.example/t/1"))
     assert (link["status"], link["text"]) == ("blocked", bot)
     assert link["reason"]
 
@@ -1005,3 +1005,69 @@ def test_a_cut_text_stored_as_verified_is_replaced_by_the_whole_page(monkeypatch
     monkeypatch.setattr(resolve, "extract_article", lambda url: ("", "x" * 500_000, ""))
     record = resolve.resolve_record(settled(make_link(status="verified", text="x" * 400_000)))
     assert len(record["links"][0]["text"]) == 500_000
+
+
+###############################################################################
+# Reddit posts -- read from the archive, never from the bot-checked page
+###############################################################################
+
+REDDIT_URL = "https://www.reddit.com/r/AI_Agents/comments/1xd8lab/what_should_a_harness_handle/"
+
+
+def archive_answers(monkeypatch: pytest.MonkeyPatch, posts: list[dict] | None,
+                    status_code: int = 200) -> None:
+    """Make the archive return these posts, and any other fetch fail the test."""
+    import types
+
+    import requests
+
+    def get(url: str, **_: object) -> types.SimpleNamespace:
+        assert url == resolve.REDDIT_ARCHIVE
+        return types.SimpleNamespace(status_code=status_code, json=lambda: {"data": posts})
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(resolve, "REDDIT_PAUSE", 0)
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    (REDDIT_URL, "1xd8lab"),
+    ("https://old.reddit.com/r/x/comments/1XD8LAB/", "1xd8lab"),
+    ("https://www.reddit.com/r/AI_Agents/", ""),
+    ("https://notreddit.com/r/x/comments/1xd8lab/", ""),
+    ("https://example.com/comments/1xd8lab", ""),
+])
+def test_reddit_post_id_extraction(url: str, expected: str) -> None:
+    assert resolve.reddit_post_id(url) == expected
+
+
+def test_a_reddit_post_resolves_to_its_own_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    archive_answers(monkeypatch, [{"title": "Harness", "selftext": "Full body.", "url": REDDIT_URL}])
+    link = resolve.resolve_link(make_link(REDDIT_URL))
+    assert (link["status"], link["text"]) == ("verified", "Harness\n\nFull body.")
+
+
+def test_a_reddit_post_that_only_shares_a_link_keeps_the_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    archive_answers(monkeypatch, [{"title": "Look", "selftext": "", "url": "https://example.com/a"}])
+    assert resolve.resolve_link(make_link(REDDIT_URL))["text"] == "Look\n\nhttps://example.com/a"
+
+
+def test_a_removed_reddit_post_is_unresolved_with_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    archive_answers(monkeypatch, [{"title": "Gone", "selftext": "[removed]", "url": REDDIT_URL}])
+    link = resolve.resolve_link(make_link(REDDIT_URL))
+    assert (link["status"], link["text"]) == ("unresolved", "") and "removed" in link["reason"]
+
+
+def test_a_post_the_archive_lacks_is_unresolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    archive_answers(monkeypatch, [])
+    assert "does not hold" in resolve.resolve_link(make_link(REDDIT_URL))["reason"]
+
+
+def test_an_archive_outage_is_unresolved_so_it_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    archive_answers(monkeypatch, None, status_code=500)
+    link = resolve.resolve_link(make_link(REDDIT_URL))
+    assert (link["status"], link["reason"]) == ("unresolved", "Reddit archive: HTTP 500")
+
+
+def test_a_link_holding_only_a_bot_check_is_fetched_again() -> None:
+    link = make_link(REDDIT_URL, status="blocked", text="Prove your humanity")
+    assert resolve.retry_due(link, datetime(2026, 12, 22, tzinfo=timezone.utc))
