@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -188,3 +189,16 @@ def test_links_table_carries_the_link_url(tmp_path):
     export.export_db(root, db)
     import sqlite3
     assert sqlite3.connect(db).execute("SELECT url FROM links").fetchone() == ("https://example.com/a",)
+
+
+def test_importing_the_same_database_twice_changes_nothing(tmp_path: Path) -> None:
+    source, target, db = tmp_path / "a", tmp_path / "b", tmp_path / "x.db"
+    # A thumbnail-only video an earlier build called verified.
+    video = {"media_key": "13_1", "kind": "video", "url": "", "reason": ""}
+    store.write_json_atomic(store.record_path(source, "1"), {
+        "id": "1", "text": "t", "links": [], "media": [video], "resolve_status": "verified"})
+    export_db(source, db)
+    import_db(target, db)
+    once = store.read_record(target, "1")
+    import_db(target, db)
+    assert store.read_record(target, "1") == once

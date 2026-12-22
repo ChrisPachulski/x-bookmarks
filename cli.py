@@ -16,6 +16,7 @@ import argparse
 import collections
 import logging
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from x_bookmarks import auth, export, feeds, fetch, records, resolve, store
@@ -71,8 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
              "earlier builds), then re-resolve them through the API; also "
              "relabel stored pages that are only a notice to AI agents and "
              "derive every record's status again (both without network); "
-             "re-fetch pages stored with the wrong charset; add links found in "
-             "stored thread and quoted posts")
+             "re-fetch pages stored with the wrong charset; put back creation "
+             "dates that re-fetches moved; add links found in stored thread and "
+             "quoted posts")
 
     run_parser = subparsers.add_parser("run", help="fetch then resolve")
     run_parser.add_argument("--max-pages", type=int, default=None)
@@ -163,7 +165,13 @@ def command_feeds(root: Path, sources_path: Path, only: list[str],
             print(f"WARNING: {name} returned nothing to parse; its page or feed may have moved")
     print(f"feeds: {totals['total']} records, {totals['added']} new, "
           f"{totals['updated']} updated -- run `resolve` then `export`")
-    return 0
+    failed = [name for name, c in counts.items() if c.get("failed")]
+    if failed:
+        print(f"WARNING: {len(failed)} of {len(counts)} sources FAILED: {', '.join(failed)}",
+              file=sys.stderr)
+    # The weekly job stops on a non-zero exit, so a run that retrieved anything
+    # exits 0 and what it brought in still gets resolved and exported.
+    return 1 if len(failed) == len(counts) else 0
 
 
 def command_auth() -> int:
@@ -251,16 +259,21 @@ def command_resolve(root: Path, resolve_all: bool, limit: int | None,
     client = None
     if missing:
         client = fetch.build_client(auth.get_access_token())
-        post_lookup.update(fetch.fetch_posts(client, missing))
+        looked_up = fetch.lookup_posts(client, missing)
+        post_lookup.update(looked_up["posts"])
+        post_lookup.update({post_id: {"lookup_error": error}
+                            for post_id, error in looked_up["failed"].items()})
 
-    # A thread is walked once, when its bookmark first arrives. Records that
-    # are already settled are never re-searched, even under --all, so a
-    # routine run costs searches only for what is new.
+    # A thread is walked once: when its bookmark arrives, or on a later run
+    # when that walk failed or never happened. A settled thread is never
+    # searched again, even under --all.
+    now = datetime.now(timezone.utc)
     arriving = [
         record for record in pending
-        if record.get("source") == records.X_SOURCE
-        and record.get("resolve_status") in (None, "", "pending")
-        and not record.get("thread")
+        if fetch.awaiting_thread(record, now)
+        or (record.get("source") == records.X_SOURCE
+            and record.get("resolve_status") in (None, "", "pending")
+            and not record.get("thread"))
     ]
     threads: dict = {}
     if arriving:
@@ -345,7 +358,7 @@ def command_backfill_post_links(root: Path) -> tuple[int, int]:
 def command_threads(root: Path, ids: list[str], limit: int) -> int:
     """Walk same-author threads for bookmarks already in the store.
 
-    Without --id, every bookmark with no thread attempt yet: an older
+    Without --id, every bookmark with no thread, or whose walk failed: an older
     self-reply is marked blocked without a call, and only posts from the
     last 7 days are searched. With --id, exactly those bookmarks, re-walked
     even when a thread is stored -- the merge keeps the better walk.
@@ -358,7 +371,8 @@ def command_threads(root: Path, ids: list[str], limit: int) -> int:
         for absent in sorted(wanted - {record["id"] for record in targets}):
             print(f"no stored bookmark {absent}", file=sys.stderr)
     else:
-        targets = [record for record in stored if not record.get("thread")]
+        targets = [record for record in stored
+                   if (record.get("thread") or {}).get("status") in (None, "unresolved")]
     if not targets:
         print("No bookmarks to walk.")
         return 0
@@ -441,6 +455,8 @@ def dispatch(args: argparse.Namespace) -> int:
             redecoded = command_redecode(root)
             print(f"re-decoded {redecoded} records whose stored pages were "
                   "read with the wrong charset")
+            restored = store.restore_first_dates(root)
+            print(f"restored the first-seen date on {restored} records")
             linked, added = command_backfill_post_links(root)
             print(f"added {added} links found in thread and quoted posts "
                   f"to {linked} records")

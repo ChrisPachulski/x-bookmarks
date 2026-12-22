@@ -68,11 +68,26 @@ def thread() -> st.SearchStrategy[dict[str, Any] | None]:
     }))
 
 
+def quoted(post_id: str) -> st.SearchStrategy[dict[str, Any]]:
+    return st.fixed_dictionaries({
+        "type": st.just("quoted"), "id": st.just(post_id), "text": TEXT,
+        "author_username": st.sampled_from(["", "other"]),
+    })
+
+
+def referenced() -> st.SearchStrategy[list[dict[str, Any]]]:
+    keys = st.lists(st.sampled_from(["7", "8"]), unique=True, max_size=2)
+    return keys.flatmap(lambda chosen: st.tuples(*[quoted(key) for key in chosen]).map(list))
+
+
 def record() -> st.SearchStrategy[dict[str, Any]]:
     return st.fixed_dictionaries({
         "id": st.just("100"), "text": TEXT, "source": st.just("x_api_v2_bookmarks"),
-        "links": links(), "media": media(), "thread": thread(),
-        "referenced": st.just([]), "article": st.just({}), "resolve_status": STATUS,
+        "links": links(), "media": media(), "thread": thread(), "referenced": referenced(),
+        "article": st.fixed_dictionaries({"title": st.sampled_from(["", "T"]), "text": TEXT}),
+        "author": st.fixed_dictionaries({"username": st.sampled_from(["", "writer"])}),
+        "created_at": st.sampled_from(["2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z"]),
+        "resolve_status": STATUS,
     })
 
 
@@ -157,6 +172,35 @@ def test_merge_never_loses_a_playable_media_url(stored: dict[str, Any], incoming
         assert item["media_key"] in found, item
         if item["url"]:
             assert found[item["media_key"]]["url"], (item, found[item["media_key"]])
+
+
+###############################################################################
+# The record's own content
+###############################################################################
+
+
+@PAIRS
+@given(record(), record())
+def test_merge_never_shortens_the_post_or_its_article(stored: dict[str, Any], incoming: dict[str, Any]) -> None:
+    merged = merge_record(stored, incoming)
+    assert len(merged["text"]) >= len(stored["text"])
+    assert len(merged["article"]["text"]) >= len(stored["article"]["text"])
+
+
+@PAIRS
+@given(record(), record())
+def test_merge_never_drops_or_shortens_a_quoted_post(stored: dict[str, Any], incoming: dict[str, Any]) -> None:
+    found = {item["id"]: item for item in merge_record(stored, incoming)["referenced"]}
+    for item in stored["referenced"]:
+        assert len(found[item["id"]]["text"]) >= len(item["text"]), (item, found[item["id"]])
+
+
+@PAIRS
+@given(record(), record())
+def test_merge_never_blanks_an_author_or_moves_a_date_later(stored: dict[str, Any], incoming: dict[str, Any]) -> None:
+    merged = merge_record(stored, incoming)
+    assert merged["author"]["username"] or not stored["author"]["username"]
+    assert merged["created_at"] <= stored["created_at"]
 
 
 ###############################################################################

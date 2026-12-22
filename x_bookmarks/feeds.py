@@ -500,6 +500,18 @@ def drop_stored_aliases(items: list[FeedItem], source: dict[str, Any],
     return kept
 
 
+def arxiv_record_id(item: FeedItem, known_ids: set[str]) -> str | None:
+    """The stored record of an earlier version of this paper, None when there is none."""
+    # A revision joins its paper's record as a second link, so both texts are
+    # kept. A version already stored under its own id stays where it is.
+    paper = re.fullmatch(r"(.+)v(\d+)", str(item["extra"].get("arxiv_id") or ""))
+    if not paper or stable_id(item["url"]) in known_ids:
+        return None
+    earlier = (stable_id(f"https://arxiv.org/pdf/{paper[1]}v{number}")
+               for number in range(1, int(paper[2])))
+    return next((record_id for record_id in earlier if record_id in known_ids), None)
+
+
 # arXiv fallback. The search API (export.arxiv.org/api/query) answers HTTP 429
 # "Rate exceeded." or times out for hours at a time whatever our rate; arXiv
 # staff call it a capacity limit. The website search is disallowed by
@@ -680,7 +692,9 @@ def fetch_sources(root: Path, sources: list[dict[str, Any]], known_ids: set[str]
                     if parsed > len(items):
                         log.info("%s: %d items already stored under an older address",
                                  name, parsed - len(items))
-                records = [item_to_record(i, name, tier, retrieved_at) for i in items]
+                records = [item_to_record(i, name, tier, retrieved_at,
+                                          record_id=arxiv_record_id(i, known_ids))
+                           for i in items]
             elif kind == "page":
                 records = [item_to_record(i, name, tier, retrieved_at, record_id=rid, link_text=text)
                            for i, rid, text in fetch_page(source, known_ids)]

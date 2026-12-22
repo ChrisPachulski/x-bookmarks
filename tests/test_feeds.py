@@ -529,3 +529,47 @@ def test_source_with_only_items_older_than_the_window_does_not_warn(
         counts = feeds.fetch_sources(tmp_path, [{"name": "old", "kind": "rss", "url": "u"}], set())
     assert counts["old"] == {"items": 0, "new": 0}
     assert "nothing to parse" not in caplog.text
+
+
+###############################################################################
+# arXiv revisions
+###############################################################################
+
+
+def arxiv_item(version: str) -> feeds.FeedItem:
+    return feeds.FeedItem(url=f"https://arxiv.org/pdf/{version}", title="Paper", summary="Abstract",
+                          published="2026-11-01T00:00:00Z", author="A", extra={"arxiv_id": version})
+
+
+def store_versions(root: Path, monkeypatch: pytest.MonkeyPatch, versions: list[str]) -> None:
+    """Run the driver once per version, as weekly runs would meet them."""
+    source = {"name": "papers", "kind": "arxiv", "query": "q", "since_days": 100_000}
+    for version in versions:
+        def fetched(source: dict, version: str = version) -> list[feeds.FeedItem]:
+            return [arxiv_item(version)]
+
+        monkeypatch.setattr(feeds, "fetch_arxiv", fetched)
+        feeds.fetch_sources(root, [source], store.known_ids(root),
+                            on_records=functools.partial(store.save_records, root))
+
+
+def test_a_revised_paper_joins_the_record_of_its_first_version(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store_versions(tmp_path, monkeypatch, ["2611.00001v1", "2611.00001v2", "2611.00001v3"])
+    assert len(store.known_ids(tmp_path)) == 1
+
+
+def test_a_revised_paper_keeps_a_link_to_each_version(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store_versions(tmp_path, monkeypatch, ["2611.00001v1", "2611.00001v2"])
+    record = next(store.iter_records(tmp_path))
+    assert [link["expanded_url"][-2:] for link in record["links"]] == ["v2", "v1"]
+
+
+def test_a_version_stored_on_its_own_stays_on_its_own() -> None:
+    known = {feeds.stable_id(f"https://arxiv.org/pdf/2611.00001v{n}") for n in (1, 2)}
+    assert feeds.arxiv_record_id(arxiv_item("2611.00001v2"), known) is None
+
+
+def test_a_paper_never_stored_gets_its_own_record() -> None:
+    assert feeds.arxiv_record_id(arxiv_item("2611.00001v2"), set()) is None

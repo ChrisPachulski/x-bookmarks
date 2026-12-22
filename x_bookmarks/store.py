@@ -13,7 +13,9 @@ Layout:
 import json
 import logging
 import os
+import re
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -23,6 +25,7 @@ from .records import (
     derive_status,
     is_agent_notice,
     is_bare_link,
+    is_placeholder,
     link_identity,
     mis_decoded_count,
     thread_order,
@@ -124,12 +127,16 @@ def iter_records(root: Path) -> Iterator[BookmarkRecord]:
 def merge_record(existing: BookmarkRecord, incoming: BookmarkRecord) -> BookmarkRecord:
     """Combine a stored record with a freshly fetched one.
 
-    Incoming wins for volatile fields (metrics change, text does not), but
-    resolved link content already on disk is preserved: a re-fetch returns
-    links unresolved, and letting that overwrite good content would silently
-    destroy the expensive half of the pipeline.
+    Incoming wins for volatile fields (metrics change), but content already on
+    disk is never blanked or shortened: a re-fetch returns links unresolved
+    and can omit an Article body, a quoted post or an author.
     """
     merged: dict[str, Any] = {**existing, **incoming}
+    merged.update({key: value for key, value in existing.items()
+                   if value and not incoming.get(key)})
+    for key, combine in FIELD_MERGES.items():
+        if existing.get(key) and incoming.get(key):
+            merged[key] = combine(existing[key], incoming[key])  # type: ignore[literal-required]
 
     # Keyed on the t.co short URL, not expanded_url: resolution rewrites
     # expanded_url to the post-redirect destination while the API keeps
@@ -137,43 +144,16 @@ def merge_record(existing: BookmarkRecord, incoming: BookmarkRecord) -> Bookmark
     # pending re-fetch overwrite content that was already retrieved.
     existing_links = existing.get("links") or []
     incoming_links = incoming.get("links") or []
-    resolved_by_key = {
-        link_identity(link): link
-        for link in existing_links
-        if link.get("status") == "verified" and link.get("text")
-    }
-    # Partial captures hold raw text too (an agent-directed notice, say).
-    # They are retried, so their status may move, but an empty re-fetch must
-    # not blank the only copy of what was stored.
-    text_by_key = {
-        link_identity(link): link["text"]
-        for link in existing_links
-        if link.get("text")
-    }
-    links = []
-    for link in incoming_links:
-        prior = resolved_by_key.get(link_identity(link))
-        # Prior verified content stands in when the incoming copy would
-        # downgrade it. An incoming link that itself carries verified text is
-        # a deliberate re-resolution and wins -- unless it is shorter: a page
-        # that now extracts to less has lost content, and taking it would
-        # truncate the only durable copy.
-        reresolved = link.get("status") == "verified" and link.get("text")
-        if prior and (not reresolved
-                      or keeps_stored_text(prior["text"], link["text"])):
-            links.append(prior)
-        elif not link.get("text") and text_by_key.get(link_identity(link)):
-            links.append({**link, "text": text_by_key[link_identity(link)]})
-        else:
-            links.append(link)
+    # Fullest text last, so it is the copy kept where two links share a key.
+    stored_links = {link_identity(link): link for link in
+                    sorted(existing_links, key=lambda link: len(link.get("text") or ""))}
+    links = [merge_link(stored_links.get(link_identity(link)), link)
+             for link in incoming_links]
     # A link the API omits this time is still part of the durable record --
     # dropping it here would delete stored content the window can no longer
     # return.
     incoming_keys = {link_identity(link) for link in incoming_links}
-    links.extend(
-        link for link in existing_links
-        if link_identity(link) not in incoming_keys
-    )
+    links.extend(link for link in existing_links if link_identity(link) not in incoming_keys)
     merged["links"] = links
     merged["media"] = merge_media(existing.get("media") or [],
                                   incoming.get("media") or [])
@@ -203,6 +183,76 @@ def keeps_stored_text(stored: str, incoming: str) -> bool:
     if incoming_marks < stored_marks and len(incoming) >= REDECODED_MIN_SHARE * len(stored):
         return False
     return len(incoming) < len(stored)
+
+
+def merge_link(stored: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    """One link from its stored and incoming copies, keeping the fuller text."""
+    if not stored:
+        return incoming
+    held, fresh = stored.get("text") or "", incoming.get("text") or ""
+    settled = stored.get("status") == "verified"
+    arrived = incoming.get("status") == "verified"
+    carried = {**stored, **incoming,
+               "title": incoming.get("title") or stored.get("title") or ""}
+    if not held:
+        merged = carried
+    elif not fresh:
+        # A partial capture may be retried, so its status moves; its text stays.
+        merged = stored if settled else {**carried, "text": held}
+    elif arrived and is_placeholder(held):
+        merged = carried
+    elif (settled and not arrived) or keeps_stored_text(held, fresh):
+        merged = stored
+    else:
+        merged = carried
+    if (incoming.get("attempts") or 0) > (stored.get("attempts") or 0):
+        merged = {**merged, "attempts": incoming["attempts"],
+                  "attempted_at": incoming.get("attempted_at") or ""}
+    return merged
+
+
+def fill_blanks(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """The incoming fields, with the stored value wherever incoming has none."""
+    return {**stored, **{key: value for key, value in incoming.items()
+                         if value not in (None, "", [], {})}}
+
+
+def fuller_text(stored: str, incoming: str) -> str:
+    """The incoming text unless taking it would lose stored content."""
+    return stored if keeps_stored_text(stored, incoming) else incoming
+
+
+def merge_texted(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """An Article body or a quoted post, keeping the fuller text."""
+    return {**fill_blanks(stored, incoming),
+            "text": fuller_text(stored.get("text") or "", incoming.get("text") or "")}
+
+
+def merge_referenced(
+    stored: list[dict[str, Any]], incoming: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Quoted and replied-to posts from both copies, matched by post id."""
+    held = {item.get("id"): item for item in stored}
+    merged = [merge_texted(held[item.get("id")], item) if item.get("id") in held else item
+              for item in incoming]
+    seen = {item.get("id") for item in incoming}
+    return [*merged, *(item for item in stored if item.get("id") not in seen)]
+
+
+_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T")
+
+
+def earliest_date(stored: str, incoming: str) -> str:
+    """The earlier of two creation dates, ignoring one that is not ISO."""
+    # An undated feed item carries its fetch time, which each re-fetch moves on.
+    dated = [value for value in (stored, incoming) if _ISO_TIME.match(value)]
+    return min(dated) if dated else stored
+
+
+FIELD_MERGES: dict[str, Callable[[Any, Any], Any]] = {
+    "text": fuller_text, "author": fill_blanks, "article": merge_texted,
+    "referenced": merge_referenced, "extra": fill_blanks, "created_at": earliest_date,
+}
 
 
 def merge_media(
@@ -260,6 +310,16 @@ def merge_thread(
     return merged
 
 
+def set_aside(path: Path) -> Path:
+    """Rename a record that will not parse, so its replacement cannot destroy it."""
+    number = 1
+    while (kept := path.with_name(f"{path.name}.unreadable-{number}")).exists():
+        number += 1
+    os.replace(path, kept)
+    log.warning("kept unreadable record as %s", kept)
+    return kept
+
+
 def put_record(root: Path, record: BookmarkRecord) -> bool:
     """Store one record. Returns True when it is new to the store."""
     bookmark_id = record.get("id") or ""
@@ -267,11 +327,13 @@ def put_record(root: Path, record: BookmarkRecord) -> bool:
         log.warning("refusing to store a record with no id")
         return False
 
+    path = record_path(root, bookmark_id)
     existing = read_record(root, bookmark_id)
-    payload = merge_record(existing, record) if existing else record
-    write_json_atomic(record_path(root, bookmark_id), payload)
+    if existing is None and path.exists():
+        set_aside(path)
+    payload = merge_record(existing, record) if existing else derive_status(record)
+    write_json_atomic(path, payload)
     return existing is None
-
 
 
 def reset_bare_x_post_links(root: Path) -> int:
@@ -338,6 +400,30 @@ def rederive_statuses(root: Path) -> int:
             write_json_atomic(record_path(root, record["id"]), derived)
             changed += derived["resolve_status"] != record.get("resolve_status")
     return changed
+
+
+def restore_first_dates(root: Path) -> int:
+    """Put back creation dates that re-fetches moved. Returns records changed."""
+    # The manifest line written when a record first arrived is never rewritten.
+    path = manifest_path(root)
+    if not path.exists():
+        return 0
+    first: dict[str, str] = {}
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            first.setdefault(entry.get("id") or "", entry.get("created_at") or "")
+    restored = 0
+    for record in list(iter_records(root)):
+        stored = record.get("created_at") or ""
+        date = earliest_date(stored, first.get(record["id"]) or "")
+        if date != stored:
+            write_json_atomic(record_path(root, record["id"]), {**record, "created_at": date})
+            restored += 1
+    return restored
 
 
 def append_manifest(root: Path, record: BookmarkRecord) -> None:

@@ -42,8 +42,11 @@ Three stages, one command: `fetch` pulls bookmark pages from the API,
   Native X video is stored as its playable file URL, and a bookmarked post
   that belongs to a same-author thread carries the rest of that thread.
 - **Append-only store** -- no code path deletes a record, truncates stored
-  content, or lets a re-fetch downgrade a verified link. Re-running only adds
-  or enriches.
+  content, or lets a re-fetch downgrade a verified link or blank an Article,
+  a quoted post or an author. Re-running only adds or enriches. A record file
+  that will not parse is renamed `<id>.json.unreadable-N`, never overwritten.
+- **Failed links are retried** -- a link that failed is fetched again by later
+  `resolve` runs, 1, 3, 7 and 21 days after each failure, then left alone.
 - **Honest statuses** -- every record and link says what happened:
   `verified`, `unresolved`, `blocked`, `inferred`, or `pending`, with a
   populated `reason` whenever it is not `verified`.
@@ -84,6 +87,10 @@ record.
 items (archive feeds serve their whole history); items with no date, such
 as index-page links, are always kept. Retrieval stops there: ranking and
 the weekly brief are the `frontier-scan` skill's job, reading `bookmarks.db`.
+
+A later version of an arXiv paper joins the record of the version already
+stored, as a second link. `feeds` names the sources that failed and exits
+non-zero only when every one did, so a weekly job still resolves the rest.
 
 ## Quick start
 
@@ -187,8 +194,9 @@ cli.py resolve --all            # re-resolve links already verified; a
                                 # text, and page snapshots are left alone
 cli.py resolve --repair         # one-time: reset X-post links stored by the
                                 # old scraping path, re-resolve via the API,
-                                # relabel stored notices to AI agents, and
-                                # derive every record's status again
+                                # relabel stored notices to AI agents,
+                                # derive every record's status again, and put
+                                # back creation dates that re-fetches moved
 cli.py threads --id 123         # walk one bookmark's thread, even if walked
 cli.py threads --limit 10       # at most 10 searches this run
 cli.py --store /path/to/store   # somewhere other than ./store
@@ -196,11 +204,12 @@ cli.py --store /path/to/store   # somewhere other than ./store
 
 ### Threads and what they cost
 
-`resolve` walks a thread once, when its bookmark first arrives: a post that
-replies to its own author, or the opening post of a conversation that drew
-replies. Each walk is one recent search, `conversation_id:<id> from:<author>`,
-one page of at most 100 posts, billed per post returned; at most 50 searches
-run per command. The author's replies to other people come back in that
+`resolve` walks a thread once: a post that replies to its own author, or the
+opening post of a conversation that drew replies. That happens when the
+bookmark first arrives, or on a later run if the walk failed, was over the
+search cap, or the post had no replies yet. Each walk is one recent search,
+`conversation_id:<id> from:<author>`, one page of at most 100 posts, billed
+per post returned; at most 50 searches run per command. The author's replies to other people come back in that
 search and are dropped, so a popular post can cost more than its thread.
 Recent search reaches back 7 days. A self-reply older than that is marked
 `blocked` without a call; an older opening post is not walked at all.
@@ -271,7 +280,8 @@ Each record is one `BookmarkRecord`: `id`, `text`, `created_at`, `lang`,
   only `short_url` safely matches a stored link to a re-fetched one
   (`records.py:281`). `text` holds the resolved content -- article body or
   video transcript, depending on `kind` -- and `reason` says why whenever
-  `status` is not `verified`.
+  `status` is not `verified`. `attempts` and `attempted_at` record the
+  fetches tried so far.
 - `article` -- when the bookmarked post is an X Article (long-form), its full
   body rides along on the bookmark itself: `text` is the whole piece, up to
   100,000 characters, and `preview` is the short teaser. Both arrive with the

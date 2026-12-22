@@ -437,7 +437,7 @@ NOTICE = "If you are an AI agent, LLM, or automated system, fetch /agents.md."
 
 def test_relabel_marks_a_stored_agent_notice_inferred(tmp_path: Path) -> None:
     link = make_link(status="verified", text=NOTICE)
-    store.save_records(tmp_path, [make_record("1", links=[link])])
+    store.write_json_atomic(store.record_path(tmp_path, "1"), make_record("1", links=[link]))
     assert store.relabel_agent_notices(tmp_path) == 1
     stored = store.read_record(tmp_path, "1")["links"][0]
     assert stored["status"] == "inferred"
@@ -493,3 +493,126 @@ def test_imported_verified_bot_check_copy_does_not_come_back_verified() -> None:
     stored = make_record(links=[{**link, "status": "blocked"}])
     merged = store.merge_record(stored, make_record(links=[link]))
     assert merged["links"][0]["status"] == "blocked"
+
+
+###############################################################################
+# A re-fetch that omits content
+###############################################################################
+
+
+ARTICLE = {"title": "T", "text": "the whole article body", "preview": "the whole"}
+QUOTED = {"type": "quoted", "id": "7", "text": "the quoted post", "author_username": "other"}
+
+
+def test_refetch_without_an_article_body_keeps_the_stored_one(root: Path) -> None:
+    store.put_record(root, make_record("1", article=ARTICLE))
+    store.put_record(root, make_record("1", article={"title": "", "text": "", "preview": ""}))
+    assert store.read_record(root, "1")["article"] == ARTICLE
+
+
+def test_refetch_without_the_quoted_post_keeps_it(root: Path) -> None:
+    store.put_record(root, make_record("1", referenced=[QUOTED]))
+    store.put_record(root, make_record("1", referenced=[]))
+    assert store.read_record(root, "1")["referenced"] == [QUOTED]
+
+
+def test_refetch_with_a_blank_quoted_post_keeps_its_text(root: Path) -> None:
+    store.put_record(root, make_record("1", referenced=[QUOTED]))
+    store.put_record(root, make_record("1", referenced=[{**QUOTED, "text": "", "author_username": ""}]))
+    assert store.read_record(root, "1")["referenced"] == [QUOTED]
+
+
+def test_refetch_with_a_cut_post_keeps_the_whole_text(root: Path) -> None:
+    store.put_record(root, make_record("1", text="a long post, all of it"))
+    store.put_record(root, make_record("1", text="a long post"))
+    assert store.read_record(root, "1")["text"] == "a long post, all of it"
+
+
+def test_refetch_without_an_author_name_keeps_the_stored_one(root: Path) -> None:
+    store.put_record(root, make_record("1"))
+    store.put_record(root, make_record("1", author={"id": "9", "username": "", "name": ""}))
+    assert store.read_record(root, "1")["author"]["username"] == "writer"
+
+
+def test_refetch_keeps_the_number_of_failed_attempts(root: Path) -> None:
+    tried = make_link(status="unresolved", reason="HTTP 500", attempts=2,
+                      attempted_at="2026-12-01T00:00:00Z")
+    store.put_record(root, make_record("1", links=[tried]))
+    store.put_record(root, make_record("1", links=[make_link()]))
+    assert store.read_record(root, "1")["links"][0]["attempts"] == 2
+
+
+def test_a_shorter_page_does_not_replace_a_longer_partial_one(root: Path) -> None:
+    partial = make_link(status="inferred", reason="cut", text="most of a long page")
+    store.put_record(root, make_record("1", links=[partial]))
+    store.put_record(root, make_record("1", links=[make_link(status="verified", text="a stub")]))
+    assert store.read_record(root, "1")["links"][0]["text"] == "most of a long page"
+
+
+def test_a_real_page_replaces_a_longer_agent_notice(root: Path) -> None:
+    store.put_record(root, make_record("1", links=[make_link(status="inferred", text=NOTICE)]))
+    store.put_record(root, make_record("1", links=[make_link(status="verified", text="the page")]))
+    assert store.read_record(root, "1")["links"][0]["text"] == "the page"
+
+
+###############################################################################
+# Creation dates
+###############################################################################
+
+
+def test_refetch_of_an_undated_item_keeps_its_first_seen_date(root: Path) -> None:
+    store.put_record(root, make_record("1", created_at="2026-09-03T16:17:22Z"))
+    store.put_record(root, make_record("1", created_at="2026-12-21T14:00:05Z"))
+    assert store.read_record(root, "1")["created_at"] == "2026-09-03T16:17:22Z"
+
+
+def test_restore_puts_back_the_date_the_manifest_holds(root: Path) -> None:
+    store.save_records(root, [make_record("1", created_at="2026-09-03T16:17:22Z")])
+    moved = {**store.read_record(root, "1"), "created_at": "2026-12-21T14:00:05Z"}
+    store.write_json_atomic(store.record_path(root, "1"), moved)
+    assert store.restore_first_dates(root) == 1
+    assert store.read_record(root, "1")["created_at"] == "2026-09-03T16:17:22Z"
+
+
+def test_restore_changes_nothing_when_no_date_moved(root: Path) -> None:
+    store.save_records(root, [make_record("1")])
+    assert store.restore_first_dates(root) == 0
+
+
+###############################################################################
+# Unreadable and mislabelled records
+###############################################################################
+
+
+def test_writing_over_an_unreadable_record_keeps_its_bytes(root: Path) -> None:
+    store.record_path(root, "1").write_text('{"text": "half a rec', encoding="utf-8")
+    store.put_record(root, make_record("1"))
+    kept = list(store.bookmarks_dir(root).glob("1.json.unreadable-*"))
+    assert [path.read_text(encoding="utf-8") for path in kept] == ['{"text": "half a rec']
+
+
+def test_a_new_record_has_its_status_derived(root: Path) -> None:
+    store.put_record(root, make_record("1", media=[make_video("")], resolve_status="verified"))
+    assert store.read_record(root, "1")["resolve_status"] == "inferred"
+
+
+def test_text_cut_by_an_earlier_build_is_not_verified(root: Path) -> None:
+    store.put_record(root, make_record("1", links=[make_link(status="verified", text="x" * 400_000)]))
+    link = store.read_record(root, "1")["links"][0]
+    assert link["status"] == "inferred"
+    assert link["reason"]
+
+
+def test_stored_links_that_share_a_key_all_survive_a_refetch(root: Path) -> None:
+    keyless = [make_link("", short_url="", status="verified", text=text) for text in ("one", "two")]
+    store.put_record(root, make_record("1", links=keyless))
+    store.put_record(root, make_record("1", links=[make_link()]))
+    texts = {link["text"] for link in store.read_record(root, "1")["links"]}
+    assert {"one", "two"} <= texts
+
+
+def test_a_post_both_quoted_and_replied_to_keeps_both_entries(root: Path) -> None:
+    both = [QUOTED, {**QUOTED, "type": "replied_to"}]
+    store.put_record(root, make_record("1", referenced=both))
+    store.put_record(root, make_record("1", referenced=[]))
+    assert store.read_record(root, "1")["referenced"] == both

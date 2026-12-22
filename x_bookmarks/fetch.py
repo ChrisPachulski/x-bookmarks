@@ -62,6 +62,8 @@ MAX_IDS_PER_LOOKUP = 100
 
 MAX_RESULTS_PER_PAGE = 100
 API_WINDOW_LIMIT = 800
+# Empty pages in a row that still promise more before the walk gives up.
+MAX_EMPTY_PAGES = 3
 
 
 ###############################################################################
@@ -106,12 +108,14 @@ def fetch_page(client: Any, pagination_token: str | None) -> dict[str, Any]:
 def iter_pages(client: Any, max_pages: int | None = None) -> Iterator[dict[str, Any]]:
     """Yield raw pages until exhausted.
 
-    Stops on an empty page or a missing next_token. A page that raises
-    propagates -- the caller decides what a partial run means, because only
-    it can report that the store is now incomplete.
+    Stops on a missing next_token. An empty page that carries one is skipped,
+    since bookmarks can follow it. A page that raises propagates -- the caller
+    decides what a partial run means, because only it can report that the
+    store is now incomplete.
     """
     token: str | None = None
     page_number = 0
+    empty_pages = 0
 
     while True:
         if max_pages is not None and page_number >= max_pages:
@@ -120,16 +124,18 @@ def iter_pages(client: Any, max_pages: int | None = None) -> Iterator[dict[str, 
 
         page = fetch_page(client, token)
         tweets = page.get("data") or []
-        if not tweets:
-            return
-
-        page_number += 1
-        log.info("page %d: %d bookmarks", page_number, len(tweets))
-        yield page
-
         token = (page.get("meta") or {}).get("next_token")
+        if tweets:
+            empty_pages = 0
+            page_number += 1
+            log.info("page %d: %d bookmarks", page_number, len(tweets))
+            yield page
+        else:
+            empty_pages += 1
         if not token:
             return
+        if empty_pages >= MAX_EMPTY_PAGES:
+            raise RuntimeError(f"{empty_pages} empty pages in a row, with more promised")
 
 
 ###############################################################################
@@ -137,11 +143,17 @@ def iter_pages(client: Any, max_pages: int | None = None) -> Iterator[dict[str, 
 ###############################################################################
 
 
-def fetch_posts(client: Any, ids: list[str]) -> dict[str, dict[str, str]]:
+class PostLookup(TypedDict):
+    posts: dict[str, dict[str, str]]  # id -> text, author_username, conversation_id, created_at
+    failed: dict[str, str]            # id -> why the request for it failed
+
+
+def lookup_posts(client: Any, ids: list[str]) -> PostLookup:
     """Look up posts by id, batched.
 
-    Returns {id: {text, author_username, conversation_id, created_at}}; the
-    last two cost nothing extra and are what a thread walk needs.
+    An id absent from both halves is one the API answered for and did not
+    return: deleted, protected, or not a post. A failed request says nothing
+    about its posts, so those ids are reported apart.
 
     This is how an X permalink gets resolved. Scraping x.com returns the
     page's OG metadata -- in practice a few hundred characters of *reply*
@@ -150,6 +162,7 @@ def fetch_posts(client: Any, ids: list[str]) -> dict[str, dict[str, str]]:
     """
     unique = [i for i in dict.fromkeys(ids) if i]
     out: dict[str, dict[str, str]] = {}
+    failed: dict[str, str] = {}
 
     for start in range(0, len(unique), MAX_IDS_PER_LOOKUP):
         batch = unique[start:start + MAX_IDS_PER_LOOKUP]
@@ -161,6 +174,7 @@ def fetch_posts(client: Any, ids: list[str]) -> dict[str, dict[str, str]]:
             ) or {}
         except Exception as exc:
             log.warning("post lookup failed for %d ids: %s", len(batch), exc)
+            failed.update(dict.fromkeys(batch, f"{type(exc).__name__}: {exc}"))
             continue
 
         users = {
@@ -183,7 +197,12 @@ def fetch_posts(client: Any, ids: list[str]) -> dict[str, dict[str, str]]:
         if missing:
             log.info("%d of %d ids not returned (deleted, protected, or not a post)",
                      len(missing), len(batch))
-    return out
+    return PostLookup(posts=out, failed=failed)
+
+
+def fetch_posts(client: Any, ids: list[str]) -> dict[str, dict[str, str]]:
+    """The posts the API returned for these ids."""
+    return lookup_posts(client, ids)["posts"]
 
 
 class FetchResult(TypedDict):
@@ -306,6 +325,19 @@ def within_search_window(created_at: str, now: datetime) -> bool:
     return now - posted <= timedelta(days=SEARCH_WINDOW_DAYS)
 
 
+def awaiting_thread(record: BookmarkRecord, now: datetime) -> bool:
+    """True for a bookmark whose thread no walk has settled and one still could."""
+    thread = record.get("thread") or {}
+    if record.get("source") != X_SOURCE or thread.get("status") not in (None, "unresolved"):
+        return False
+    if is_self_reply(record) and not thread:
+        # Past the window the walk marks it blocked, at no cost.
+        return True
+    return (within_search_window(str(record.get("created_at") or ""), now)
+            and (is_self_reply(record)
+                 or opens_a_conversation(record, str(record.get("conversation_id") or ""))))
+
+
 def search_conversation(
     client: Any, conversation_id: str, username: str,
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -349,7 +381,7 @@ def fetch_threads(
         r["id"] for r in bookmarks
         if r["id"] in in_window and not r.get("conversation_id")
     ))
-    looked_up = fetch_posts(client, unknown) if unknown else {}
+    looked_up = lookup_posts(client, unknown) if unknown else PostLookup(posts={}, failed={})
 
     threads: dict[str, ThreadRecord] = {}
     searched: list[tuple[BookmarkRecord, str, list[dict[str, Any]], bool]] = []
@@ -357,7 +389,7 @@ def fetch_threads(
     for record in bookmarks:
         record_id = record["id"]
         conversation_id = str(record.get("conversation_id")
-                              or (looked_up.get(record_id) or {}).get("conversation_id")
+                              or (looked_up["posts"].get(record_id) or {}).get("conversation_id")
                               or "")
         self_reply = is_self_reply(record)
         if not (self_reply or opens_a_conversation(record, conversation_id)):
@@ -371,10 +403,11 @@ def fetch_threads(
                     "the replied-to post was captured")
             continue
         if not conversation_id:
+            error = looked_up["failed"].get(record_id)
             threads[record_id] = unwalked_thread(
                 "", "unresolved",
-                "conversation id not returned by the API (deleted, "
-                "protected, or the lookup failed)")
+                f"post lookup failed: {error}" if error else
+                "conversation id not returned by the API (deleted or protected)")
             continue
         if searches >= limit:
             log.info("thread search cap (%d) reached; %s left for a later "
@@ -400,10 +433,15 @@ def fetch_threads(
         if conversation_id != record["id"]
         and conversation_id not in {str(post.get("id")) for post in found}
     ))
-    roots = fetch_posts(client, roots_wanted) if roots_wanted else {}
+    roots = lookup_posts(client, roots_wanted) if roots_wanted else PostLookup(posts={}, failed={})
     for record, conversation_id, found, more in searched:
-        threads[record["id"]] = assemble_thread(
-            record, conversation_id, found, roots.get(conversation_id), more)
+        thread = assemble_thread(
+            record, conversation_id, found, roots["posts"].get(conversation_id), more)
+        if conversation_id in roots["failed"]:
+            # Unresolved, not inferred: the posts found are kept and a later run retries.
+            thread["status"] = "unresolved"
+            thread["reason"] = f"opening post lookup failed: {roots['failed'][conversation_id]}"
+        threads[record["id"]] = thread
 
     lookups = len(unknown) + len(roots_wanted)
     log.info("threads: %d searches, %d posts looked up, %d threads recorded",

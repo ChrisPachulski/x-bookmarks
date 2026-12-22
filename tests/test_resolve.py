@@ -1,6 +1,7 @@
 """Resolution tests. Network is mocked; transform logic is tested directly."""
 
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -914,3 +915,93 @@ def test_select_without_ids_takes_only_pending_records() -> None:
 def test_select_without_ids_under_all_takes_every_record() -> None:
     chosen, _absent = resolve.select_for_resolve(STORED_FOR_SELECTION, True, [], None)
     assert [r["id"] for r in chosen] == ["a", "b", "c"]
+
+
+NOW = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+
+
+def settled(link: dict[str, Any]) -> dict[str, Any]:
+    return {"id": "1", "resolve_status": "unresolved", "links": [link]}
+
+
+def is_selected(record: dict[str, Any]) -> bool:
+    return bool(resolve.select_for_resolve([record], False, [], None, now=NOW)[0])
+
+
+def test_a_failed_link_from_an_earlier_build_is_tried_again() -> None:
+    assert is_selected(settled(make_link(status="unresolved", reason="HTTP 500")))
+
+
+def test_a_link_that_failed_yesterday_twice_is_not_tried_yet() -> None:
+    link = make_link(status="unresolved", attempts=2, attempted_at="2026-12-20T12:00:00Z")
+    assert not is_selected(settled(link))
+
+
+def test_a_link_is_tried_again_once_its_wait_is_over() -> None:
+    link = make_link(status="unresolved", attempts=2, attempted_at="2026-12-18T12:00:00Z")
+    assert is_selected(settled(link))
+
+
+def test_a_link_that_used_up_its_tries_is_left_alone() -> None:
+    link = make_link(status="unresolved", attempts=5, attempted_at="2026-01-01T00:00:00Z")
+    assert not is_selected(settled(link))
+
+
+def test_an_x_post_the_api_did_not_return_is_not_tried_again() -> None:
+    assert not is_selected(settled(make_link("https://x.com/a/status/1", kind="x_post",
+                                             status="unresolved")))
+
+
+def test_a_blocked_link_is_not_tried_again() -> None:
+    assert not is_selected(settled(make_link(status="blocked", reason="image")))
+
+
+def test_a_text_cut_by_an_earlier_build_is_fetched_again() -> None:
+    assert is_selected(settled(make_link(status="inferred", text="x" * 400_000)))
+
+
+def test_a_failed_thread_walk_is_selected_inside_the_window() -> None:
+    record = {"id": "100", "source": "x_api_v2_bookmarks", "resolve_status": "inferred", "links": [],
+              "created_at": "2026-12-20T00:00:00Z", "conversation_id": "100",
+              "metrics": {"reply_count": 3}, "thread": {"status": "unresolved", "posts": []}}
+    assert is_selected(record)
+
+
+def test_each_fetch_of_a_link_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "expand_url", lambda url: (url, ""))
+    monkeypatch.setattr(resolve, "extract_article", lambda url: ("", "", "HTTP 500"))
+    link = resolve.resolve_record(settled(make_link(status="unresolved", attempts=1)))["links"][0]
+    assert link["attempts"] == 2 and link["attempted_at"]
+
+
+###############################################################################
+# Long pages and failed lookups
+###############################################################################
+
+
+def test_a_page_longer_than_400000_characters_is_stored_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = b"word " * 100_000
+    fake_get(monkeypatch, {resolve.ACCEPT_MARKDOWN_FIRST: (200, "text/markdown; charset=utf-8", body)})
+    assert len(resolve.extract_article("https://example.com/a")[1]) == 500_000
+
+
+def test_a_page_over_the_byte_cap_is_inferred_with_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "MAX_FETCH_BYTES", 10)
+    monkeypatch.setattr(resolve, "expand_url", lambda url: (url, ""))
+    fake_get(monkeypatch, {resolve.ACCEPT_MARKDOWN_FIRST: (200, "text/markdown; charset=utf-8", b"a long page")})
+    link = resolve.resolve_link(make_link())
+    assert link["status"] == "inferred" and link["reason"] and link["text"]
+
+
+def test_an_x_post_whose_lookup_failed_stays_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "expand_url", lambda url: (url, ""))
+    link = resolve.resolve_link(make_link("https://x.com/a/status/7", kind="x_post"),
+                                post_lookup={"7": {"lookup_error": "429 Too Many Requests"}})
+    assert link["status"] == "pending" and "429" in link["reason"]
+
+
+def test_a_cut_text_stored_as_verified_is_replaced_by_the_whole_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(resolve, "expand_url", lambda url: (url, ""))
+    monkeypatch.setattr(resolve, "extract_article", lambda url: ("", "x" * 500_000, ""))
+    record = resolve.resolve_record(settled(make_link(status="verified", text="x" * 400_000)))
+    assert len(record["links"][0]["text"]) == 500_000
