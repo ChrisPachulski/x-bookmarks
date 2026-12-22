@@ -223,7 +223,9 @@ curl -LO https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6
 ```
 
 A machine without them says so and leaves those entries unread. The second
-file detects speech: without it, Whisper invents words for silent clips.
+file detects speech: without it, Whisper invents words for silent clips. Music
+can still pass it, so a transcript of three distinct words or fewer is not
+stored as speech; the reason quotes it.
 
 ### Threads and what they cost
 
