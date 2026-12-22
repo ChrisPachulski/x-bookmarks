@@ -42,6 +42,8 @@ class LinkRecord(TypedDict):
     # Id of the thread post or quoted post the link was found in; absent for
     # links on the bookmarked post itself.
     from_post: NotRequired[str]
+    attempts: NotRequired[int]      # fetches tried so far
+    attempted_at: NotRequired[str]  # ISO UTC time of the last one
 
 
 class AuthorRecord(TypedDict):
@@ -252,8 +254,26 @@ def is_bot_check(text: str) -> bool:
     return len(text) <= BOT_CHECK_MAX_CHARS and bool(_BOT_CHECK.search(text))
 
 
+# Builds before 2026-12-22 cut every text here and still called it verified.
+OLD_TEXT_CUT = 400_000
+TEXT_CUT_REASON = (
+    f"the text was cut at {OLD_TEXT_CUT:,} characters by an earlier build; the "
+    "rest was not stored"
+)
+
+
+def is_cut_text(text: str) -> bool:
+    """True when a stored text ends exactly where earlier builds cut."""
+    return len(text or "") == OLD_TEXT_CUT
+
+
+def is_placeholder(text: str) -> bool:
+    """True when a text stands in for the content rather than being part of it."""
+    return is_bare_link(text) or is_agent_notice(text) or is_bot_check(text)
+
+
 def settle_link(link: dict[str, Any]) -> dict[str, Any]:
-    """The link, held below verified when its text is a notice or a bot check."""
+    """The link, held below verified when its text is a notice, a bot check or cut short."""
     # Applied on every derive, so a copy imported from another machine that
     # still reads verified is corrected on arrival.
     if link.get("status") != "verified":
@@ -263,6 +283,8 @@ def settle_link(link: dict[str, Any]) -> dict[str, Any]:
         return {**link, "status": "blocked", "reason": BOT_CHECK_REASON}
     if is_agent_notice(text):
         return {**link, "status": "inferred", "reason": AGENT_NOTICE_REASON}
+    if is_cut_text(text):
+        return {**link, "status": "inferred", "reason": TEXT_CUT_REASON}
     return link
 
 

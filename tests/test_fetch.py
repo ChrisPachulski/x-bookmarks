@@ -454,3 +454,75 @@ def test_walk_reports_what_it_cost() -> None:
         posts={"100": {"text": "the opening post", "conversation_id": "100"}})
     walk = fetch.fetch_threads(client, [self_reply("102", "101", "100")], now=NOW)
     assert (walk["searches"], walk["lookups"]) == (1, 1)
+
+
+###############################################################################
+# Empty pages and failed lookups
+###############################################################################
+
+
+def test_an_empty_page_with_a_next_token_does_not_end_the_walk(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = [make_page(["1"], "t1"), make_page([], "t2"), make_page(["2"], None)]
+    monkeypatch.setattr(fetch, "build_client", lambda token: fake_client(pages))
+    result = fetch.fetch_bookmarks("token", known_ids=None)
+    assert [r["id"] for r in result["records"]] == ["1", "2"]
+
+
+def test_endless_empty_pages_stop_the_walk_as_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = [make_page(["1"], "t"), *[make_page([], "t") for _ in range(20)]]
+    monkeypatch.setattr(fetch, "build_client", lambda token: fake_client(pages))
+    assert fetch.fetch_bookmarks("token", known_ids=None)["complete"] is False
+
+
+def failing_lookup(ids: list[str], **kwargs: object) -> dict:
+    raise RuntimeError("429 Too Many Requests")
+
+
+def test_ids_of_a_failed_lookup_are_reported_with_the_error() -> None:
+    client = types.SimpleNamespace(get_tweets=failing_lookup)
+    assert "429" in fetch.lookup_posts(client, ["1"])["failed"]["1"]
+
+
+def test_a_post_the_api_did_not_return_is_not_a_failed_lookup() -> None:
+    client = types.SimpleNamespace(get_tweets=lambda ids, **kwargs: {"data": []})
+    assert fetch.lookup_posts(client, ["1"])["failed"] == {}
+
+
+def test_thread_whose_opening_post_lookup_failed_is_left_to_retry() -> None:
+    client = thread_client(found={"100": {"data": [api_post("101", "100"), api_post("102", "101")]}})
+    client.get_tweets = failing_lookup
+    thread = fetch.fetch_threads(client, [self_reply("102", "101", "100")], now=NOW)["threads"]["102"]
+    assert thread["status"] == "unresolved"
+    assert [post["id"] for post in thread["posts"]] == ["101", "102"]
+
+
+###############################################################################
+# Threads still owed a walk
+###############################################################################
+
+
+FAILED_WALK = {"conversation_id": "100", "status": "unresolved", "reason": "429", "posts": []}
+
+
+def test_a_failed_walk_is_owed_again_inside_the_window() -> None:
+    assert fetch.awaiting_thread(x_record("100", thread=FAILED_WALK), NOW)
+
+
+def test_a_failed_walk_is_not_owed_once_the_search_cannot_reach_it() -> None:
+    assert not fetch.awaiting_thread(x_record("100", thread=FAILED_WALK, created_at=OLD), NOW)
+
+
+def test_a_thread_the_search_cap_left_out_is_owed_a_walk() -> None:
+    assert fetch.awaiting_thread(x_record("100"), NOW)
+
+
+def test_a_settled_thread_is_not_walked_again() -> None:
+    assert not fetch.awaiting_thread(x_record("100", thread={**FAILED_WALK, "status": "verified"}), NOW)
+
+
+def test_a_post_without_replies_is_owed_no_walk() -> None:
+    assert not fetch.awaiting_thread(x_record("100", metrics={"reply_count": 0}), NOW)
+
+
+def test_an_old_self_reply_never_walked_is_owed_its_blocked_mark() -> None:
+    assert fetch.awaiting_thread(self_reply("101", "100", "100", created_at=OLD), NOW)

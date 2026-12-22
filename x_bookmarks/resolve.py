@@ -13,8 +13,10 @@ Every failure is per-item and non-fatal. One dead link must not cost a run.
 import logging
 import re
 from collections.abc import Iterable, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict
 
+from .fetch import awaiting_thread, utc_now
 from .records import (
     AGENT_NOTICE_REASON,
     BOT_CHECK_REASON,
@@ -26,6 +28,7 @@ from .records import (
     is_agent_notice,
     is_bot_check,
     is_bare_link,
+    is_cut_text,
     is_x_article,
     mis_decoded_count,
     record_status,
@@ -38,7 +41,8 @@ from .records import (
 log = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = 30
-MAX_TEXT_CHARS = 400_000
+# Days to wait after each failed fetch of a link; after the last, it is left alone.
+RETRY_AFTER_DAYS = (1, 3, 7, 21)
 
 # Bound on how much of a response body is read. A bookmarked URL is attacker-
 # controllable content; an unbounded read lets one link exhaust memory.
@@ -300,7 +304,8 @@ def extract_article(url: str) -> tuple[str, str, str]:
 
     Returns (title, text, reason). An empty text with an empty reason means
     the page fetched cleanly but held no extractable article body -- which is
-    a real outcome for video pages and app shells, not an error.
+    a real outcome for video pages and app shells, not an error. A text with
+    a reason is partial.
     """
     page = fetch_page(url, ACCEPT_MARKDOWN_FIRST)
     if page["status"] in (406, 415):
@@ -318,16 +323,18 @@ def extract_article(url: str) -> tuple[str, str, str]:
         if truncated:
             return "", "", f"PDF larger than the {fetch_cap(url)} byte cap"
         text, reason = extract_pdf(payload)
-        return "", persistable(text)[:MAX_TEXT_CHARS], reason
+        return "", persistable(text), reason
 
+    cut = ""
     if truncated:
         log.warning("body of %s truncated at %d bytes", url, fetch_cap(url))
+        cut = f"page larger than the {fetch_cap(url)} byte cap; only its start was read"
     body = payload.decode(body_encoding(payload, content_type), errors="replace")
     if "markdown" in content_type:
         text = clean_text(body)
-        return markdown_title(text), text[:MAX_TEXT_CHARS], ""
+        return markdown_title(text), text, cut
     title, text = extract_from_html(body, url)
-    return title, clean_text(text)[:MAX_TEXT_CHARS], ""
+    return title, clean_text(text), cut
 
 
 def extract_pdf(payload: bytes) -> tuple[str, str]:
@@ -458,6 +465,11 @@ def resolve_x_post(
         return resolved  # type: ignore[return-value]
 
     post = post_lookup.get(status_id)
+    if post and post.get("lookup_error"):
+        # The request failed, so nothing is known about the post itself.
+        resolved.update(status="pending",
+                        reason=f"post lookup failed: {post['lookup_error']}")
+        return resolved  # type: ignore[return-value]
     if not post or not post.get("text"):
         resolved.update(
             status="unresolved",
@@ -544,7 +556,7 @@ def resolve_link(
         # page, so it reads as partial rather than retrieved.
         resolved.update(status="inferred", text=text, reason=AGENT_NOTICE_REASON)
     elif text:
-        resolved.update(status="verified", text=text, reason="")
+        resolved.update(status="inferred" if reason else "verified", text=text, reason=reason)
     else:
         resolved.update(
             status="unresolved",
@@ -629,7 +641,9 @@ def resolve_record(
 
     out: list[LinkRecord] = []
     for link in links:
-        if keep_settled and link.get("status") == "verified" and link.get("text"):
+        # A text an earlier build cut reads verified on disk but is not whole.
+        whole = snapshot or not is_cut_text(link.get("text") or "")
+        if keep_settled and whole and link.get("status") == "verified" and link.get("text"):
             out.append(link)
             continue
         # A quoted post's Article link points at the body that post already
@@ -649,7 +663,8 @@ def resolve_record(
                 "reason": "",
             })
             continue
-        out.append(resolve_link(link, post_lookup=post_lookup))
+        out.append({**resolve_link(link, post_lookup=post_lookup),  # type: ignore[arg-type]
+                    "attempts": (link.get("attempts") or 0) + 1, "attempted_at": utc_now()})
 
     return derive_status({**record, "links": out})  # type: ignore[return-value]
 
@@ -708,18 +723,44 @@ def backfill_post_links(record: BookmarkRecord) -> tuple[BookmarkRecord, int]:
     return derive_status({**record, "links": links}), added  # type: ignore[return-value]
 
 
+def retry_due(link: LinkRecord, now: datetime) -> bool:
+    """True when a failed or cut-short link has waited long enough for another fetch."""
+    # An X post the API answered for and did not return is gone; a lookup that
+    # failed leaves its link pending, which every run takes.
+    failed = link.get("status") == "unresolved" and link.get("kind") != "x_post"
+    if not failed and not is_cut_text(link.get("text") or ""):
+        return False
+    attempts = link.get("attempts") or 0
+    if attempts == 0:
+        return True
+    if attempts > len(RETRY_AFTER_DAYS):
+        return False
+    last = datetime.strptime(link.get("attempted_at") or "1970-01-01T00:00:00Z",
+                             "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return now - last >= timedelta(days=RETRY_AFTER_DAYS[attempts - 1])
+
+
+def needs_resolving(record: BookmarkRecord, now: datetime) -> bool:
+    """True for a record with work never tried, or failed and due another try."""
+    return (record.get("resolve_status") in (None, "", "pending")
+            or awaiting_thread(record, now)
+            or any(retry_due(link, now) for link in (record.get("links") or [])))
+
+
 def select_for_resolve(stored: Iterable[BookmarkRecord], resolve_all: bool,
-                       ids: Sequence[str], limit: int | None) -> tuple[list[BookmarkRecord], list[str]]:
+                       ids: Sequence[str], limit: int | None,
+                       now: datetime | None = None) -> tuple[list[BookmarkRecord], list[str]]:
     """The records a resolve run takes, and the requested ids absent from the store."""
-    # With ids, exactly those records whatever their status; without, pending
-    # records (every record under resolve_all). limit caps either selection.
+    # With ids, exactly those records whatever their status; without, records
+    # with work left (every record under resolve_all). limit caps either selection.
+    now = now or datetime.now(timezone.utc)
     if ids:
         wanted = set(ids)
         chosen = [record for record in stored if record["id"] in wanted]
         absent = sorted(wanted - {record["id"] for record in chosen})
     else:
         chosen = [record for record in stored
-                  if resolve_all or record.get("resolve_status") in (None, "", "pending")]
+                  if resolve_all or needs_resolving(record, now)]
         absent = []
     return (chosen[:limit] if limit else chosen), absent
 
