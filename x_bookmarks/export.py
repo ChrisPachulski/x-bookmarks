@@ -32,6 +32,7 @@ from .store import (
 log = logging.getLogger(__name__)
 
 DEFAULT_DB = Path("bookmarks.db")
+MEDIA_COLUMNS = ("media_key", "kind", "url", "text_status", "text_reason", "text_by", "text")
 
 SCHEMA = """
 CREATE TABLE bookmarks (
@@ -53,6 +54,17 @@ CREATE TABLE links (
     text        TEXT
 );
 CREATE INDEX links_by_bookmark ON links(bookmark_id);
+CREATE TABLE media (
+    bookmark_id TEXT NOT NULL REFERENCES bookmarks(id),
+    media_key   TEXT,
+    kind        TEXT,
+    url         TEXT,
+    text_status TEXT,
+    text_reason TEXT,
+    text_by     TEXT,
+    text        TEXT
+);
+CREATE INDEX media_by_bookmark ON media(bookmark_id);
 """
 
 ###############################################################################
@@ -101,6 +113,10 @@ def export_db(root: Path, db_path: Path = DEFAULT_DB) -> dict[str, int]:
                 ),
             )
             counts["links"] += 1
+        connection.executemany(
+            "INSERT INTO media VALUES (?,?,?,?,?,?,?,?)",
+            [(record["id"], *(item.get(column) for column in MEDIA_COLUMNS))
+             for item in record.get("media") or []])
 
     connection.commit()
     connection.close()

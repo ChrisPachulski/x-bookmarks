@@ -59,6 +59,13 @@ class MediaRecord(TypedDict):
     preview_image_url: str
     duration_ms: int | None
     reason: str  # why a video or GIF has no playable url, else empty
+    # Written together by media.with_text; absent until the entry was read.
+    text: NotRequired[str]                   # words spoken in it, or shown in it
+    text_status: NotRequired[ResolveStatus]
+    text_reason: NotRequired[str]
+    text_by: NotRequired[str]                # the program that read it
+    text_attempts: NotRequired[int]
+    text_attempted_at: NotRequired[str]      # ISO UTC time of the last one
 
 
 class ArticleRecord(TypedDict):

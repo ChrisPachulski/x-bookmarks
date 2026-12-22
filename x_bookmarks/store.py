@@ -255,23 +255,41 @@ FIELD_MERGES: dict[str, Callable[[Any, Any], Any]] = {
 }
 
 
+# Which of two readings of one video or picture is kept. "blocked" says there
+# are no words in it, which is an answer; "unresolved" is only a failed try.
+_READING_RANK = {"verified": 4, "inferred": 3, "blocked": 2, "unresolved": 1}
+_READING_FIELDS = ("text", "text_status", "text_reason", "text_by",
+                   "text_attempts", "text_attempted_at")
+
+
+def reading_worth(item: dict[str, Any]) -> tuple[int, int, int]:
+    """Sort key for a reading: how settled, then how much text, then how recent."""
+    return (_READING_RANK.get(item.get("text_status") or "", 0),
+            len(item.get("text") or ""), item.get("text_attempts") or 0)
+
+
+def merge_media_item(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """One video or picture from both copies, keeping the better reading whole."""
+    kept = max(incoming, stored, key=reading_worth)
+    return {**fill_blanks(stored, incoming),
+            **{key: kept[key] for key in _READING_FIELDS if key in kept}}
+
+
 def merge_media(
     existing: list[dict[str, Any]], incoming: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Media from a re-fetch, never losing a playable url already stored.
+    """Media from a re-fetch, never losing a playable url or words already stored.
 
     A copy fetched without `variants` -- an older build, or a database from
     a machine running one -- carries video with an empty url. Letting it win
-    would put the thumbnail-only record back. Keyed on media_key, which X
-    assigns and never changes; an entry the re-fetch omits is kept.
+    would put the thumbnail-only record back. No fetch carries the words read
+    from the file. Keyed on media_key, which X assigns and never changes; an
+    entry the re-fetch omits is kept.
     """
     stored = {item.get("media_key"): item for item in existing}
-    media = []
-    for item in incoming:
-        prior = stored.get(item.get("media_key")) or {}
-        if prior.get("url") and not item.get("url"):
-            item = {**item, "url": prior["url"]}
-        media.append(item)
+    media = [merge_media_item(stored[item.get("media_key")], item)
+             if item.get("media_key") in stored else item
+             for item in incoming]
     incoming_keys = {item.get("media_key") for item in incoming}
     media.extend(item for item in existing
                  if item.get("media_key") not in incoming_keys)

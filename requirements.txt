@@ -3,3 +3,4 @@ requests>=2.31
 trafilatura>=1.12
 youtube-transcript-api>=1.0
 pypdf>=5.0
+pyobjc-framework-Vision>=11.0; sys_platform == "darwin"

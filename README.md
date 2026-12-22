@@ -41,6 +41,9 @@ Three stages, one command: `fetch` pulls bookmark pages from the API,
   API -- never by scraping, which returns reply text masquerading as the post.
   Native X video is stored as its playable file URL, and a bookmarked post
   that belongs to a same-author thread carries the rest of that thread.
+- **Words inside media** -- `media` writes down the speech in stored X videos
+  and the text shown in pictures. Both are read on your own machine; nothing
+  is uploaded, and no API is called.
 - **Append-only store** -- no code path deletes a record, truncates stored
   content, or lets a re-fetch downgrade a verified link or blank an Article,
   a quoted post or an author. Re-running only adds or enriches. A record file
@@ -181,6 +184,7 @@ links with stored content: 121
 .venv/bin/python cli.py resolve      # resolve links already stored
 .venv/bin/python cli.py status       # what is on disk
 .venv/bin/python cli.py threads      # walk threads for stored bookmarks
+.venv/bin/python cli.py media        # read the words in videos and pictures
 .venv/bin/python cli.py export       # rebuild bookmarks.db from the store
 ```
 
@@ -199,8 +203,29 @@ cli.py resolve --repair         # one-time: reset X-post links stored by the
                                 # back creation dates that re-fetches moved
 cli.py threads --id 123         # walk one bookmark's thread, even if walked
 cli.py threads --limit 10       # at most 10 searches this run
+cli.py media --limit 20         # shortest first, so pictures come before video
+cli.py media --id 123           # read one bookmark's media again
 cli.py --store /path/to/store   # somewhere other than ./store
 ```
+
+### Reading videos and pictures
+
+`media` is separate from `run` because a long talk takes minutes. It reads
+only what was never read; a failed read is retried like a failed link. Pictures
+use the text recognition built into macOS, installed with
+`requirements.txt`. Videos need two programs and two model files (1.6 GB):
+
+```bash
+brew install ffmpeg whisper-cpp
+mkdir -p ~/.cache/whisper.cpp && cd ~/.cache/whisper.cpp
+curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+curl -LO https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin
+```
+
+A machine without them says so and leaves those entries unread. The second
+file detects speech: without it, Whisper invents words for silent clips. Music
+can still pass it, so a transcript of three distinct words or fewer is not
+stored as speech; the reason quotes it.
 
 ### Threads and what they cost
 
@@ -246,8 +271,8 @@ store/
 bookmarks.db            SQLite copy (untracked), rebuilt by `run` and `export`
 ```
 
-`bookmarks.db` is a derived artifact: two tables (`bookmarks`, `links`) for
-querying, with each full record preserved in a JSON column. It exists so other
+`bookmarks.db` is a derived artifact: three tables (`bookmarks`, `links`,
+`media`) for querying, with each full record preserved in a JSON column. It exists so other
 machines get the content without re-fetching against the API's sliding window.
 Regenerate it; never hand-edit it.
 
@@ -278,17 +303,17 @@ Each record is one `BookmarkRecord`: `id`, `text`, `created_at`, `lang`,
   is a link's stable identity: resolution rewrites `expanded_url` to the
   post-redirect destination while the API keeps returning the original, so
   only `short_url` safely matches a stored link to a re-fetched one
-  (`records.py:281`). `text` holds the resolved content -- article body or
+  (`records.py`, `link_identity`). `text` holds the resolved content -- article body or
   video transcript, depending on `kind` -- and `reason` says why whenever
   `status` is not `verified`. `attempts` and `attempted_at` record the
   fetches tried so far.
 - `article` -- when the bookmarked post is an X Article (long-form), its full
   body rides along on the bookmark itself: `text` is the whole piece, up to
   100,000 characters, and `preview` is the short teaser. Both arrive with the
-  fetch at no extra API cost (`records.py:51`, `fetch.py:21`).
+  fetch at no extra API cost (`records.py`, `ArticleRecord`).
 - `referenced[]` -- quoted, replied-to, or retweeted posts, each carrying its
   `text` and `author_username` where the API supplied them in the same
-  response (`records.py:64`). When the quoted post is itself an Article,
+  response (`records.py`, `ReferencedRecord`). When the quoted post is itself an Article,
   `text` is the Article's title and body, not the bare t.co the post carries.
 - `text` on the record, and on every `referenced[]` entry, is the whole post.
   The API truncates `text` at 280 characters and puts the full post under
@@ -298,8 +323,12 @@ Each record is one `BookmarkRecord`: `id`, `text`, `created_at`, `lang`,
   under `note_tweet.entities`, and both are stored (`build_links`).
 - `media[]` -- for a photo, `url` is the image. For video and GIFs it is the
   highest-bitrate mp4 from the API's `variants`, with `preview_image_url` the
-  thumbnail. The file itself is not downloaded. A video with no playable url
-  says why in its `reason`.
+  thumbnail. The file itself is not kept. A video with no playable url
+  says why in its `reason`. After `media` has read an entry, `text` holds the
+  words, `text_by` names the program that produced them, and `text_status` and
+  `text_reason` work as on a link: `blocked` means there was nothing to read (no
+  speech, no text), `inferred` that lines too unclear to trust were left out.
+  These do not change the record's own `resolve_status`.
 - `thread` -- present once a thread walk ran. `posts` is the whole
   same-author thread in order, the bookmarked post included, each with `id`,
   `text`, and `created_at`; `status` and `reason` work as on a link.

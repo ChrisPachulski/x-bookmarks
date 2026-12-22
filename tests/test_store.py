@@ -403,6 +403,22 @@ def test_refetch_without_a_video_url_keeps_the_stored_url(root: Path) -> None:
     assert store.read_record(root, "1")["media"][0]["url"] == "https://v/a.mp4"
 
 
+def test_refetch_keeps_the_words_read_from_a_video(root: Path) -> None:
+    """The API never returns a transcript, so every re-fetch arrives without one."""
+    read = {"text": "Hello.", "text_status": "verified", "text_reason": "", "text_by": "whisper"}
+    store.put_record(root, make_record("1", media=[{**make_video("https://v/a.mp4"), **read}]))
+    store.put_record(root, make_record("1", media=[make_video("https://v/b.mp4")]))
+    assert store.read_record(root, "1")["media"][0]["text"] == "Hello."
+
+
+def test_a_failed_reading_never_replaces_a_stored_one(root: Path) -> None:
+    read = {"text": "Hello.", "text_status": "verified", "text_reason": "", "text_attempts": 1}
+    failed = {"text": "", "text_status": "unresolved", "text_reason": "404", "text_attempts": 2}
+    store.put_record(root, make_record("1", media=[{**make_video("https://v/a.mp4"), **read}]))
+    store.put_record(root, make_record("1", media=[{**make_video("https://v/a.mp4"), **failed}]))
+    assert store.read_record(root, "1")["media"][0]["text_reason"] == ""
+
+
 def test_media_omitted_by_a_refetch_is_kept(root: Path) -> None:
     store.put_record(root, make_record("1", media=[make_video("https://v/a.mp4")]))
     store.put_record(root, make_record("1", media=[]))
