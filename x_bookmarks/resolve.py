@@ -12,6 +12,7 @@ Every failure is per-item and non-fatal. One dead link must not cost a run.
 
 import logging
 import re
+import time
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict
@@ -63,6 +64,12 @@ USER_AGENT = (
 )
 
 EXPANDER_AGENT = "x-bookmarks/1.0"
+
+# Reddit answers a plain fetch with a bot check. Arctic Shift is a public archive
+# that serves Reddit's public posts by id; it asks callers to pace themselves.
+REDDIT_ARCHIVE = "https://arctic-shift.photon-reddit.com/api/posts/ids"
+REDDIT_PAUSE = 0.5  # seconds after each archive request
+_REDDIT_POST = re.compile(r"/comments/([a-z0-9]+)", re.I)
 
 # `v` may sit anywhere in the query string (watch?feature=...&v=...), and
 # hosts arrive in mixed case; both forms are real bookmarks.
@@ -337,6 +344,37 @@ def extract_article(url: str) -> tuple[str, str, str]:
     return title, clean_text(text), cut
 
 
+def reddit_post_id(url: str) -> str:
+    """Id of the Reddit post a URL points at, else empty."""
+    host = url_host(url)
+    match = _REDDIT_POST.search(url)
+    return match.group(1).lower() if match and f".{host}".endswith(".reddit.com") else ""
+
+
+def extract_reddit_post(post_id: str) -> tuple[str, str, str]:
+    """Title and text of a Reddit post from the archive. Returns (title, text, reason)."""
+    import requests
+
+    try:
+        response = requests.get(REDDIT_ARCHIVE, params={"ids": post_id}, timeout=REQUEST_TIMEOUT,
+                                headers={"User-Agent": EXPANDER_AGENT})
+        time.sleep(REDDIT_PAUSE)
+        if response.status_code != 200:
+            return "", "", f"Reddit archive: HTTP {response.status_code}"
+        posts = response.json().get("data") or []
+    except Exception as exc:
+        return "", "", f"Reddit archive: {type(exc).__name__}: {exc}"
+    if not posts:
+        return "", "", "the Reddit archive does not hold this post"
+    title = str(posts[0].get("title") or "")
+    body = str(posts[0].get("selftext") or "")
+    if body in ("[removed]", "[deleted]"):
+        return title, "", "the post's text was removed from Reddit"
+    # A post that only shares a link has no text of its own; the link is its content.
+    content = body or str(posts[0].get("url") or "")
+    return title, clean_text("\n\n".join(part for part in (title, content) if part)), ""
+
+
 def extract_pdf(payload: bytes) -> tuple[str, str]:
     """Text from PDF bytes. Returns (text, reason).
 
@@ -511,7 +549,7 @@ def resolve_link(
         )
         return resolved  # type: ignore[return-value]
 
-    final_url, redirect_reason = expand_url(url)
+    final_url, redirect_reason = (url, "") if reddit_post_id(url) else expand_url(url)
     if final_url != url:
         resolved["expanded_url"] = final_url
     # The redirect chain itself may land somewhere private; re-check before
@@ -546,7 +584,8 @@ def resolve_link(
             )
         return resolved  # type: ignore[return-value]
 
-    title, text, reason = extract_article(final_url)
+    post_id = reddit_post_id(final_url)
+    title, text, reason = extract_reddit_post(post_id) if post_id else extract_article(final_url)
     if title and not resolved.get("title"):
         resolved["title"] = title
     if text and is_bot_check(text):
@@ -735,11 +774,12 @@ def retry_wait_over(attempts: int, attempted_at: str, now: datetime) -> bool:
 
 
 def retry_due(link: LinkRecord, now: datetime) -> bool:
-    """True when a failed or cut-short link has waited long enough for another fetch."""
+    """True when a failed, cut-short or bot-checked link has waited long enough for another fetch."""
     # An X post the API answered for and did not return is gone; a lookup that
     # failed leaves its link pending, which every run takes.
+    text = link.get("text") or ""
     failed = link.get("status") == "unresolved" and link.get("kind") != "x_post"
-    if not failed and not is_cut_text(link.get("text") or ""):
+    if not failed and not is_cut_text(text) and not is_bot_check(text):
         return False
     return retry_wait_over(link.get("attempts") or 0, link.get("attempted_at") or "", now)
 
