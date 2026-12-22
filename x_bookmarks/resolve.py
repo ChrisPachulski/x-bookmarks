@@ -723,6 +723,17 @@ def backfill_post_links(record: BookmarkRecord) -> tuple[BookmarkRecord, int]:
     return derive_status({**record, "links": links}), added  # type: ignore[return-value]
 
 
+def retry_wait_over(attempts: int, attempted_at: str, now: datetime) -> bool:
+    """True when a fetch that failed this many times may be tried again."""
+    if attempts == 0:
+        return True
+    if attempts > len(RETRY_AFTER_DAYS):
+        return False
+    last = datetime.strptime(attempted_at or "1970-01-01T00:00:00Z",
+                             "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return now - last >= timedelta(days=RETRY_AFTER_DAYS[attempts - 1])
+
+
 def retry_due(link: LinkRecord, now: datetime) -> bool:
     """True when a failed or cut-short link has waited long enough for another fetch."""
     # An X post the API answered for and did not return is gone; a lookup that
@@ -730,14 +741,7 @@ def retry_due(link: LinkRecord, now: datetime) -> bool:
     failed = link.get("status") == "unresolved" and link.get("kind") != "x_post"
     if not failed and not is_cut_text(link.get("text") or ""):
         return False
-    attempts = link.get("attempts") or 0
-    if attempts == 0:
-        return True
-    if attempts > len(RETRY_AFTER_DAYS):
-        return False
-    last = datetime.strptime(link.get("attempted_at") or "1970-01-01T00:00:00Z",
-                             "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    return now - last >= timedelta(days=RETRY_AFTER_DAYS[attempts - 1])
+    return retry_wait_over(link.get("attempts") or 0, link.get("attempted_at") or "", now)
 
 
 def needs_resolving(record: BookmarkRecord, now: datetime) -> bool:

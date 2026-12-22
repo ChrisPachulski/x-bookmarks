@@ -44,6 +44,17 @@ def test_export_roundtrips_records_and_links(tmp_path):
     assert link == ("verified", "article body")
 
 
+def test_words_read_from_media_can_be_queried(tmp_path: Path) -> None:
+    root, db_path = tmp_path / "store", tmp_path / "bookmarks.db"
+    video = {"media_key": "13_1", "kind": "video", "url": "https://v/a.mp4",
+             "text": "spoken words", "text_status": "verified"}
+    store.save_records(root, [{**make_record("1", "first"), "media": [video]}])
+    export_db(root, db_path)
+    row = sqlite3.connect(db_path).execute(
+        "SELECT bookmark_id, text FROM media WHERE text LIKE '%spoken%'").fetchone()
+    assert row == ("1", "spoken words")
+
+
 def test_export_is_deterministic(tmp_path):
     root = tmp_path / "store"
     store.save_records(root, [make_record("2", "second"), make_record("1", "first")])

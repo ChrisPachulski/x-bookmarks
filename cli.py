@@ -8,6 +8,7 @@
     python cli.py status               what is on disk right now
     python cli.py feeds                retrieve frontier sources (feeds.json)
     python cli.py threads              walk same-author threads (last 7 days)
+    python cli.py media                read the words in stored videos and pictures
 
 Every command is safe to re-run. The store is append-only by design.
 """
@@ -19,7 +20,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from x_bookmarks import auth, export, feeds, fetch, records, resolve, store
+from x_bookmarks import auth, export, feeds, fetch, media, records, resolve, store
 
 ###############################################################################
 # Setup
@@ -94,6 +95,15 @@ def build_parser() -> argparse.ArgumentParser:
                                 default=fetch.MAX_THREAD_SEARCHES,
                                 help="at most N searches this run "
                                      f"(default {fetch.MAX_THREAD_SEARCHES})")
+
+    media_parser = subparsers.add_parser(
+        "media", help="read the words in stored videos and pictures, on this "
+                      "machine (needs ffmpeg, whisper-cli and macOS)")
+    media_parser.add_argument("--id", dest="ids", action="append", default=[],
+                              help="read only this bookmark's media, even if "
+                                   "already read; repeatable")
+    media_parser.add_argument("--limit", type=int, default=None,
+                              help="read at most N videos and pictures this run")
 
     feeds_parser = subparsers.add_parser(
         "feeds", help="retrieve frontier sources listed in feeds.json")
@@ -400,6 +410,51 @@ def command_threads(root: Path, ids: list[str], limit: int) -> int:
     return 1 if persist_failures else 0
 
 
+def command_media(root: Path, ids: list[str], limit: int | None) -> int:
+    """Read the words in stored media, shortest first, persisting each as it completes."""
+    for absent in sorted(set(ids) - store.known_ids(root)):
+        print(f"no stored bookmark {absent}", file=sys.stderr)
+    now = datetime.now(timezone.utc)
+    waiting = [(record["id"], item) for record in store.iter_records(root)
+               if not ids or record["id"] in ids
+               for item in (record.get("media") or [])
+               if (item.get("url") and item.get("kind") in media.READERS if ids
+                   else media.needs_reading(item, now))]
+    readable = []
+    for kind, count in collections.Counter(item["kind"] for _, item in waiting).items():
+        missing = media.missing_tools(kind)
+        if missing:
+            print(f"WARNING: {count} {kind} entries not read; this machine lacks "
+                  f"{', '.join(missing)}", file=sys.stderr)
+        else:
+            readable.extend(entry for entry in waiting if entry[1]["kind"] == kind)
+    if not readable:
+        print("No media to read.")
+        return 1 if waiting else 0
+
+    chosen = sorted(readable, key=lambda entry: entry[1].get("duration_ms") or 0)[:limit]
+    by_outcome: collections.Counter = collections.Counter()
+    persist_failures: list[str] = []
+    for number, (record_id, item) in enumerate(chosen, start=1):
+        done = media.with_text(item)
+        try:
+            # Read again: a long video outlasts other commands writing the store.
+            record = store.read_record(root, record_id)
+            store.put_record(root, {**record, "media": [
+                done if held.get("media_key") == item["media_key"] else held
+                for held in record["media"]]})
+        except Exception as exc:
+            persist_failures.append(record_id)
+            print(f"FAILED to persist {record_id}: {exc}", file=sys.stderr)
+            continue
+        by_outcome[f"{item['kind']} {done['text_status']}"] += 1
+        logging.info("media %d/%d %s %s: %s", number, len(chosen), record_id, item["kind"],
+                     done["text_reason"] or f"{len(done['text'])} characters")
+    outcomes = ", ".join(f"{outcome} {count}" for outcome, count in sorted(by_outcome.items()))
+    print(f"media: {sum(by_outcome.values())} read ({outcomes or 'none'}) -- run `export` next")
+    return 1 if persist_failures else 0
+
+
 def command_status(root: Path) -> None:
     """What is actually on disk, by honest status."""
     records = list(store.iter_records(root))
@@ -486,6 +541,9 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.command == "status":
         command_status(root)
         return 0
+
+    if args.command == "media":
+        return command_media(root, args.ids, args.limit)
 
     if args.command == "threads":
         return command_threads(root, args.ids, args.limit)

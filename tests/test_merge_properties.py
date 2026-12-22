@@ -46,6 +46,17 @@ def media_item(media_key: str) -> st.SearchStrategy[dict[str, Any]]:
         "url": st.sampled_from(["", "https://video.example/x.mp4"]),
         "preview_image_url": st.just("https://img.example/p.jpg"),
         "duration_ms": st.none(), "reason": st.just(""),
+    }).flatmap(lambda item: st.one_of(st.just(item), reading().map(lambda read: {**item, **read})))
+
+
+def reading() -> st.SearchStrategy[dict[str, Any]]:
+    """What media.with_text adds to an entry; only a settled reading holds text."""
+    empty = st.sampled_from(["blocked", "unresolved"]).map(lambda status: ("", status))
+    filled = st.tuples(st.text(alphabet="ab", min_size=1, max_size=30),
+                       st.sampled_from(["verified", "inferred"]))
+    return st.tuples(st.one_of(empty, filled), st.integers(1, 5)).map(lambda drawn: {
+        "text": drawn[0][0], "text_status": drawn[0][1], "text_reason": drawn[0][1],
+        "text_by": "reader", "text_attempts": drawn[1], "text_attempted_at": "2026-12-22T00:00:00Z",
     })
 
 
@@ -172,6 +183,27 @@ def test_merge_never_loses_a_playable_media_url(stored: dict[str, Any], incoming
         assert item["media_key"] in found, item
         if item["url"]:
             assert found[item["media_key"]]["url"], (item, found[item["media_key"]])
+
+
+@PAIRS
+@given(record(), record())
+def test_merge_never_loses_words_read_from_media(stored: dict[str, Any], incoming: dict[str, Any]) -> None:
+    for merged in (merge_record(stored, incoming), merge_record(incoming, stored)):
+        found = {item["media_key"]: item for item in merged["media"]}
+        for item in (*stored["media"], *incoming["media"]):
+            if item.get("text"):
+                assert found[item["media_key"]]["text"], (item, found[item["media_key"]])
+                assert found[item["media_key"]]["text_status"] in ("verified", "inferred")
+
+
+@PAIRS
+@given(record(), record())
+def test_a_merged_reading_comes_whole_from_one_copy(stored: dict[str, Any], incoming: dict[str, Any]) -> None:
+    sides = [item for side in (stored, incoming) for item in side["media"]]
+    for item in merge_record(stored, incoming)["media"]:
+        if item.get("text_status"):
+            assert any(all(item[key] == side.get(key) for key in ("text", "text_status", "text_reason"))
+                       for side in sides if side["media_key"] == item["media_key"]), item
 
 
 ###############################################################################
